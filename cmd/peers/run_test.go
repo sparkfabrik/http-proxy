@@ -139,7 +139,7 @@ func TestTheCompletedFileHoldsTheTimestampAndNothingElse(t *testing.T) {
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
 
 	written := time.Now().UTC()
-	if err := d.writeReport(&Report{UpdatedAt: written, Source: "socket"}); err != nil {
+	if err := d.writeReport(&Report{UpdatedAt: written, Source: "socket", Networks: d.newReport().Networks}); err != nil {
 		t.Fatalf("writing the report: %v", err)
 	}
 
@@ -150,7 +150,7 @@ func TestTheCompletedFileHoldsTheTimestampAndNothingElse(t *testing.T) {
 	if got, want := string(raw), written.Format(time.RFC3339Nano); got != want {
 		t.Errorf("the completed file holds %q, the CLI expects exactly %q", got, want)
 	}
-	for _, pair := range [][2]string{{".txt", "-color.txt"}, {"-brief", "-brief-color"}} {
+	for _, pair := range [][2]string{{".txt", "-color.txt"}, {"-status", "-status-color"}, {"-status-historical", "-status-historical-color"}} {
 		for _, suffix := range pair {
 			data, err := os.ReadFile(derivedStateFile(cfg.StateFile, suffix))
 			if err != nil {

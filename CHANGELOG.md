@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `status` shows proxy, DNS, monitoring, and per-VPN forwarding in a compact view. Use `status --verbose` for the Compose container table.
 - Peer discovery skips phones, tablets and TVs, backs off for up to one hour, and retries all eligible devices on `peers refresh`.
 - `peers status` groups devices without a running proxy into one line per VPN.
 - `peers status` shows one table per VPN with short machine names, accurate counts, and colour on terminals. ([#182](https://github.com/sparkfabrik/http-proxy/issues/182))

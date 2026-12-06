@@ -172,8 +172,7 @@ NETBIRD_SNAPSHOT_FILE="${STATE_DIR}/netbird-snapshot.json"
 TAILSCALE_STATE_FILE="${STATE_DIR}/tailscale-peers.json"
 TAILSCALE_RENDERED_FILE="${STATE_DIR}/tailscale-peers.txt"
 PEERS_COLOR_FILE="${STATE_DIR}/tailscale-peers-color.txt"
-PEERS_BRIEF_COLOR_FILE="${STATE_DIR}/tailscale-peers-brief-color"
-PEERS_BRIEF_FILE="${STATE_DIR}/tailscale-peers-brief"
+PEERS_STATUS_FILE="${STATE_DIR}/tailscale-peers-status"
 PEERS_ALL_FILE="${STATE_DIR}/tailscale-peers-all.txt"
 PEERS_CONTACTED_JSON="${STATE_DIR}/tailscale-peers-contacted.json"
 # Read by bin/lib/hosts.sh, which shellcheck follows only with -x.
@@ -422,6 +421,10 @@ _${script_name//-/_}_completion() {
             # No completion for domain names
             return 0
             ;;
+        status)
+            COMPREPLY=( \$(compgen -W "--verbose" -- "\${cur}") )
+            return 0
+            ;;
         hosts)
             COMPREPLY=( \$(compgen -W "list describe --json" -- \${cur}) )
             return 0
@@ -568,7 +571,7 @@ open_url() {
 # dispatch, so this stays a function and not a top-level case.
 needs_prerequisites() {
   case "${1}" in
-  help | version | completion | install-completion | self-update | list-certs | tailscale-status | show-config) return 1 ;;
+  help | version | status | completion | install-completion | self-update | list-certs | tailscale-status | show-config) return 1 ;;
   peers)
     case "${2:-status}" in
       write-status | status | help | -h | --help | disable) return 1 ;;
@@ -621,7 +624,7 @@ show_usage() {
   echo "Lifecycle Commands:"
   echo "  start                Start HTTP proxy (basic stack)"
   echo "  start-with-metrics   Start HTTP proxy with monitoring stack"
-  echo "  status               Show HTTP proxy status"
+  echo "  status [--verbose]   Show HTTP proxy status and optionally the container table"
   echo "  restart              Restart HTTP proxy"
   echo "  stop-metrics         Stop only monitoring services"
   echo "  clean                Stop all services and remove volumes"
@@ -1292,18 +1295,6 @@ peers_status() {
   cat "${report}"
 }
 
-show_peers_summary() {
-  if ! peers_enabled; then
-    echo "Peer routing is disabled. Run ${0} peers enable tailscale or ${0} peers enable netbird."
-  elif peers_use_color && [[ -s "${PEERS_BRIEF_COLOR_FILE}" ]]; then
-    cat "${PEERS_BRIEF_COLOR_FILE}"
-  elif [[ -s "${PEERS_BRIEF_FILE}" ]]; then
-    cat "${PEERS_BRIEF_FILE}"
-  else
-    echo "Peer routing is enabled. Run ${0} peers status for the last report."
-  fi
-}
-
 show_peers_commands() {
   echo "  peers                            Show the last peer discovery report"
   echo "  peers status [--all] [--json]    Show discovery results, with all peers or JSON on request"
@@ -1738,6 +1729,112 @@ show_version() {
   fi
 }
 
+# Match the label width of the service-rendered peer rows.
+status_row() {
+  local label="$1" style="$2" mark="$3" message="$4"
+  if peers_use_color; then
+    printf '%-11s  \033[%sm%s\033[0m %s\n' "${label}" "${style}" "${mark}" "${message}"
+  else
+    printf '%-11s  %s %s\n' "${label}" "${mark}" "${message}"
+  fi
+}
+
+status_tld() { printf '*.%s, ' "$1"; }
+
+show_status() {
+  local verbose=false cli services="" available=true proxy_running=false port revision message
+  local domains dns_config report report_text label network enabled
+  if [[ "$#" == 1 && "$1" == "--verbose" ]]; then
+    verbose=true
+  elif [[ "$#" != 0 ]]; then
+    printf 'Usage: %s status [--verbose]\n' "${0##*/}" >&2
+    return 1
+  fi
+  printf -v cli '%q' "${0##*/}"
+
+  if ! services="$(dc_cmd ps --status running --services 2>/dev/null)"; then
+    available=false
+    status_row 'HTTP proxy' 31 '✗' "container status unavailable · check with: docker compose ps"
+  elif [[ $'\n'"${services}"$'\n' == *$'\ntraefik\n'* ]]; then
+    proxy_running=true
+    revision="$(container_revision http-proxy)"
+    port="$(get_service_port traefik 8080)"
+    message="running · images ${revision}"
+    [[ -z "${port}" ]] || message+=" · dashboard http://localhost:${port}"
+    status_row 'HTTP proxy' 32 '●' "${message}"
+  else
+    status_row 'HTTP proxy' 2 '○' "stopped · start with: ${cli} start"
+  fi
+  services=$'\n'"${services}"$'\n'
+
+  domains="$(process_tlds status_tld || true)"
+  domains="${domains%, }"
+  dns_config="${domains:-*.loc} → ${HTTP_PROXY_DNS_TARGET_IP:-127.0.0.1}"
+  if [[ "${available}" == "false" ]]; then
+    status_row DNS 33 '!' "status unavailable · ${dns_config}"
+  elif [[ "${services}" == *$'\ndns\n'* ]]; then
+    status_row DNS 32 '●' "${dns_config}"
+  elif [[ "${proxy_running}" == "true" ]]; then
+    status_row DNS 31 '✗' "not running · ${dns_config} · restart with: ${cli} restart"
+  else
+    status_row DNS 2 '○' "stopped · ${dns_config}"
+  fi
+
+  if [[ "${available}" == "false" ]]; then
+    status_row Monitoring 33 '!' "status unavailable"
+  elif [[ "${services}" == *$'\nprometheus\n'* && "${services}" == *$'\ngrafana\n'* ]]; then
+    message="running"
+    port="$(get_service_port grafana 3000)"
+    [[ -z "${port}" ]] || message+=" · Grafana http://localhost:${port}"
+    port="$(get_service_port prometheus 9090)"
+    [[ -z "${port}" ]] || message+=" · Prometheus http://localhost:${port}"
+    status_row Monitoring 32 '●' "${message}"
+  elif [[ "${services}" == *$'\nprometheus\n'* || "${services}" == *$'\ngrafana\n'* ||
+          ( "${proxy_running}" == "true" && "${METRICS_ENABLED}" == "true" ) ]]; then
+    status_row Monitoring 31 '✗' "services missing · start with: ${cli} start-with-metrics"
+  else
+    status_row Monitoring 2 '○' "off · start with: ${cli} start-with-metrics"
+  fi
+
+  report="${PEERS_STATUS_FILE}"
+  if [[ "${proxy_running}" == "false" || "${services}" != *$'\ntailscale_peers\n'* ]]; then
+    report+="-historical"
+  fi
+  if peers_use_color && [[ -s "${report}-color" ]]; then
+    report+="-color"
+  fi
+  if [[ -s "${report}" ]] && { [[ "${proxy_running}" == "false" ]] ||
+      [[ "${services}" == *$'\ntailscale_peers\n'* ]] || peers_enabled; }; then
+    report_text="$(<"${report}")"
+    printf '%s\n' "${report_text//\{\{cli\}\}/"${cli}"}"
+  else
+    for network in tailscale netbird; do
+      label=Tailscale
+      enabled="${TAILSCALE_ENABLED}"
+      if [[ "${network}" == netbird ]]; then
+        label=NetBird
+        enabled="${NETBIRD_ENABLED}"
+      fi
+      if [[ "${enabled}" != "true" ]]; then
+        status_row "${label}" 2 '○' "disabled · enable with: ${cli} peers enable ${network}"
+      elif [[ "${services}" == *$'\ntailscale_peers\n'* ]]; then
+        status_row "${label}" 33 '!' "no discovery report · refresh with: ${cli} peers refresh"
+      elif [[ "${proxy_running}" == "true" ]]; then
+        status_row "${label}" 31 '✗' "discovery stopped · restart with: ${cli} restart"
+      else
+        status_row "${label}" 2 '○' "no discovery report"
+      fi
+    done
+  fi
+  printf '%13sdetails: %s peers\n' '' "${cli}"
+
+  if [[ "${verbose}" == "true" && "${available}" == "true" ]]; then
+    printf '\n'
+    dc_cmd ps
+  fi
+  [[ "${available}" == "true" ]]
+}
+
 # Runs once the Docker helpers exist and only where Docker answers.
 should_adopt_running_stacks() {
   case "${1:-}" in
@@ -1818,41 +1915,8 @@ self-test)
   exit $?
   ;;
 status)
-  log_info "HTTP Proxy Status"
-  echo "=================================="
-
-  if is_running http-proxy; then
-    log_success "HTTP Proxy is running"
-    dashboard_port=$(get_service_port traefik 8080)
-    echo "   🌐 Traefik Dashboard: http://localhost:${dashboard_port:-'not available'}"
-    echo ""
-    dc_cmd ps
-    echo ""
-
-    if [[ "${METRICS_ENABLED}" != "true" ]]; then
-      log_warning "Monitoring is not enabled"
-      echo "   💡 Start with: ${0} start-with-metrics"
-    elif is_running prometheus; then
-      log_success "Monitoring services are running"
-      grafana_port=$(get_service_port grafana 3000)
-      prometheus_port=$(get_service_port prometheus 9090)
-      echo "   📊 Grafana: http://localhost:${grafana_port:-'not available'} (admin/admin)"
-      echo "   📈 Prometheus: http://localhost:${prometheus_port:-'not available'}"
-    else
-      log_warning "Monitoring is enabled but its services are not running"
-      echo "   💡 Start them with: ${0} start-with-metrics"
-    fi
-
-    show_peers_summary
-  else
-    log_warning "HTTP Proxy is not running"
-    echo "   🚀 Start with: ${0} start"
-    if peers_enabled; then
-      echo "Peer routing: proxy stopped. Run ${0} peers status for the last report."
-    else
-      show_peers_summary
-    fi
-  fi
+  show_status "${@:2}"
+  exit $?
   ;;
 start)
   log_info "Starting HTTP Proxy (basic stack)..."

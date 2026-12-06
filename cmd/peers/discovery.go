@@ -685,12 +685,14 @@ func (d *discovery) writeReport(report *Report) error {
 	}
 	now := d.now()
 	for path, content := range map[string][]byte{
-		renderedStateFile(d.config.StateFile):                   []byte(report.render(now, false, false)),
-		derivedStateFile(d.config.StateFile, "-all.txt"):        []byte(report.render(now, false, true)),
-		derivedStateFile(d.config.StateFile, "-contacted.json"): shortJSON,
-		derivedStateFile(d.config.StateFile, "-brief"):          []byte(report.brief(false)),
-		derivedStateFile(d.config.StateFile, "-color.txt"):      []byte(report.render(now, true, false)),
-		derivedStateFile(d.config.StateFile, "-brief-color"):    []byte(report.brief(true)),
+		renderedStateFile(d.config.StateFile):                            []byte(report.render(now, false, false)),
+		derivedStateFile(d.config.StateFile, "-all.txt"):                 []byte(report.render(now, false, true)),
+		derivedStateFile(d.config.StateFile, "-contacted.json"):          shortJSON,
+		derivedStateFile(d.config.StateFile, "-color.txt"):               []byte(report.render(now, true, false)),
+		derivedStateFile(d.config.StateFile, "-status"):                  []byte(report.status(false, false)),
+		derivedStateFile(d.config.StateFile, "-status-color"):            []byte(report.status(true, false)),
+		derivedStateFile(d.config.StateFile, "-status-historical"):       []byte(report.status(false, true)),
+		derivedStateFile(d.config.StateFile, "-status-historical-color"): []byte(report.status(true, true)),
 	} {
 		if err := d.stateOwner.Write(path, content, stateFilePermissions); err != nil {
 			return err

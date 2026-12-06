@@ -18,7 +18,7 @@ func plural(count int, noun string) string {
 	return fmt.Sprintf("%d %ss", count, noun)
 }
 
-// summaryStateFile holds what `status` needs, in a form that needs no parser.
+// summaryStateFile holds the forwarded hostnames used by the hosts command.
 func summaryStateFile(stateFile string) string {
 	return strings.TrimSuffix(stateFile, filepath.Ext(stateFile)) + "-summary"
 }
@@ -62,61 +62,88 @@ func (r Report) contactedOnly() Report {
 	return r
 }
 
-func (r *Report) brief(color bool) string {
-	var forwarding, hosts int
-	var details []string
-	var machines strings.Builder
+// status renders the peer rows for the host CLI. The caller supplies its
+// executable name in place of {{cli}} without parsing the report.
+func (r *Report) status(color, historical bool) string {
+	var rows [][]string
 	for _, network := range r.Networks {
-		if network.SourceError != "" {
-			details = append(details, network.Name+" status unavailable")
+		name, noun := "Tailscale", "machine"
+		if network.Name == netbirdNetwork {
+			name, noun = "NetBird", "device"
 		}
-		for _, peer := range network.Peers {
-			if len(peer.Hosts) > 0 {
-				forwarding++
-				hosts += len(peer.Hosts)
-				fmt.Fprintf(&machines, "  %s  %s\n", cleanText(peer.Name), cleanText(strings.Join(peer.Hosts, ", ")))
-			}
+		style, mark, message := r.networkStatus(network, noun)
+		if historical {
+			style, mark = termfmt.Dim, "○"
+			message += " · not current"
 		}
+		rows = append(rows, []string{fmt.Sprintf("%-11s", name), style.Render(mark, color) + " " + cleanText(message)})
 	}
-	if r.LocalError != "" {
-		details = append(details, "local routing table unavailable")
+	if len(rows) == 0 {
+		return ""
 	}
-	var outdated, overlap int
-	for _, warning := range r.Warnings {
-		if warning.untrusted {
+	text := termfmt.Table("", rows)
+	if r.certificateHostname != "" {
+		text += fmt.Sprintf("             HTTPS needs a certificate here · {{cli}} certs generate '%s'\n", r.certificateHostname)
+	}
+	return text
+}
+
+func (r *Report) networkStatus(network NetworkReport, noun string) (termfmt.Style, string, string) {
+	switch {
+	case !network.Enabled:
+		return termfmt.Dim, "○", "disabled · enable with: {{cli}} peers enable " + network.Name
+	case network.SourceError != "":
+		return termfmt.Error, "✗", "status unavailable · " + strings.ReplaceAll(network.Fix, "spark-http-proxy", "{{cli}}")
+	case r.LocalError != "":
+		return termfmt.Error, "✗", "local routing table unavailable · " + strings.ReplaceAll(r.LocalFix, "spark-http-proxy", "{{cli}}")
+	}
+
+	var proxies, hosts int
+	var eligible []PeerReport
+	var machines []string
+	var warning bool
+	var problemFix string
+	for _, peer := range network.Peers {
+		if peer.outsideTrust() || peer.State == mobileDevice {
 			continue
 		}
-		if warning.Fix == snapshotFix {
-			outdated++
-		} else {
-			overlap++
+		eligible = append(eligible, peer)
+		if len(peer.Hosts) != 0 || peer.Status == statusOK || peer.State == viaNetBird {
+			proxies++
+		}
+		hosts += len(peer.Hosts)
+		style, _ := peerState(peer, r.UpdatedAt)
+		if style == termfmt.Error && problemFix == "" {
+			problemFix = peer.Fix
+		}
+		warning = warning || style == termfmt.Warning || style == termfmt.Error || len(peer.RejectedRules) != 0
+	}
+	for _, entry := range r.Warnings {
+		warning = warning || network.Name == netbirdNetwork && entry.Peer == ""
+	}
+	suffix := sharedDNSSuffix(eligible)
+	for _, peer := range eligible {
+		if len(peer.Hosts) != 0 {
+			machines = append(machines, shortName(peer.Name, suffix))
 		}
 	}
-	if outdated > 0 {
-		details = append(details, "NetBird snapshot may be outdated ("+plural(outdated, "warning")+")")
+	slices.Sort(machines)
+	machines = slices.Compact(machines)
+
+	message := plural(proxies, noun) + " run the proxy · no hostnames shared with you"
+	if proxies == 1 {
+		message = plural(proxies, noun) + " runs the proxy · no hostnames shared with you"
 	}
-	if overlap > 0 {
-		details = append(details, plural(overlap, "address")+" skipped in overlapping VPN ranges")
+	if hosts != 0 {
+		message = plural(hosts, "hostname") + " from " + strings.Join(machines, ", ")
 	}
-	line := "Peer routing: nothing forwarded"
-	if forwarding > 0 {
-		line = fmt.Sprintf("Peer routing: %s forwarding %s", plural(forwarding, "machine"), plural(hosts, "hostname"))
+	if problemFix != "" {
+		return termfmt.Error, "✗", message + " · " + strings.ReplaceAll(problemFix, "spark-http-proxy", "{{cli}}")
 	}
-	style := termfmt.Dim
-	if forwarding > 0 {
-		style = termfmt.OK
+	if warning {
+		return termfmt.Warning, "!", message + " · discovery warnings"
 	}
-	var b strings.Builder
-	b.WriteString(style.Render(line+".", color))
-	if len(details) != 0 {
-		b.WriteString(" " + termfmt.Warning.Render(strings.Join(details, ", ")+".", color) + " Run spark-http-proxy peers status for details.")
-	}
-	b.WriteByte('\n')
-	b.WriteString(machines.String())
-	if r.certificateHostname != "" {
-		writeCertificateHint(&b, r.certificateHostname, color)
-	}
-	return b.String()
+	return termfmt.OK, "●", message
 }
 
 var certificateHostnamePattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)

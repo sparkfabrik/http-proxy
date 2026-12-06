@@ -47,9 +47,8 @@ func TestSnapshotWarningsNameOnlyTrustedAdoptedPeers(t *testing.T) {
 	if p := networkPeer(t, report.Networks[1], "machine-b"); len(p.Hosts) != 1 || p.Hosts[0] != "netbird.loc" {
 		t.Fatalf("snapshot warnings blocked forwarding: %+v", p)
 	}
-	if !strings.Contains(report.brief(false), "4 warnings") {
-		t.Errorf("brief does not report warnings: %s", report.brief(false))
-	}
+	requireReportText(t, report.status(false, false),
+		"NetBird      ! 1 hostname from machine-b · discovery warnings")
 	path := filepath.Join(cfg.TraefikDynamicDir, traefikapi.SnapshotMiddlewareName+".yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {

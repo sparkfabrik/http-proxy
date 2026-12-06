@@ -19,7 +19,7 @@ func TestStatusShowsForwardedMachinesAndCertificateExample(t *testing.T) {
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
 	report := d.runCycle(t.Context())
 	wantCommand := "spark-http-proxy certs generate 'app.loc'"
-	for _, out := range []string{report.brief(false), report.render(report.UpdatedAt, false, true), report.Render()} {
+	for _, out := range []string{report.render(report.UpdatedAt, false, true), report.Render()} {
 		for _, want := range []string{
 			"machine-b", "app.loc, api.loc", "machine-c", "docs.loc",
 			"Over HTTPS each needs a certificate here, for example:", wantCommand,
@@ -29,9 +29,12 @@ func TestStatusShowsForwardedMachinesAndCertificateExample(t *testing.T) {
 			}
 		}
 	}
-	if got := strings.SplitN(report.brief(false), "\n", 2)[0]; got != "Peer routing: 2 machines forwarding 4 hostnames." {
-		t.Errorf("summary line = %q", got)
-	}
+	requireReportText(t, report.status(false, false),
+		"Tailscale    ● 4 hostnames from machine-b, machine-c",
+		"HTTPS needs a certificate here · {{cli}} certs generate 'app.loc'")
+	requireReportText(t, report.status(false, true),
+		"Tailscale    ○ 4 hostnames from machine-b, machine-c · not current",
+		"NetBird      ○ disabled · enable with: {{cli}} peers enable netbird · not current")
 }
 
 func TestStatusSaysNothingForwardedWithoutCertificateAdvice(t *testing.T) {
@@ -39,12 +42,31 @@ func TestStatusSaysNothingForwardedWithoutCertificateAdvice(t *testing.T) {
 	probe := &fakeProbe{routes: map[string][]traefikapi.Route{"http://http-proxy:8080": nil}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
 	report := d.runCycle(t.Context())
-	if got := report.brief(false); got != "Peer routing: nothing forwarded.\n" {
-		t.Errorf("summary = %q", got)
-	}
+	requireReportText(t, report.status(false, false),
+		"Tailscale    ● 0 machines run the proxy · no hostnames shared with you")
 	if got := report.Render(); strings.Contains(got, "certs generate") {
 		t.Errorf("report suggests a certificate without forwarding:\n%s", got)
 	}
+}
+
+func TestStatusShowsPerNetworkProblemsAndWarnings(t *testing.T) {
+	r := Report{Networks: []NetworkReport{
+		{Name: tailscaleNetwork, Enabled: true, SourceError: "status file missing",
+			Fix: "Run spark-http-proxy peers refresh."},
+		{Name: netbirdNetwork, Enabled: true, Peers: []PeerReport{
+			{Name: "desktop", Status: statusOK, newerSnapshot: true},
+		}},
+	}}
+	requireReportText(t, r.status(false, false),
+		"Tailscale    ✗ status unavailable · Run {{cli}} peers refresh.",
+		"NetBird      ! 1 device runs the proxy · no hostnames shared with you · discovery warnings")
+	requireReportText(t, r.status(true, false),
+		"Tailscale    \x1b[31m✗\x1b[0m", "NetBird      \x1b[33m!\x1b[0m")
+	r.Networks[0].SourceError = ""
+	r.LocalError = "connection refused"
+	r.LocalFix = "Check spark-http-proxy logs traefik."
+	requireReportText(t, r.status(false, false),
+		"Tailscale    ✗ local routing table unavailable · Check {{cli}} logs traefik.")
 }
 
 func TestCertificateExampleRequiresALiteralHostname(t *testing.T) {

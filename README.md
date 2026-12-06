@@ -183,8 +183,11 @@ and names `upgrade` rather than reporting that nothing is served.
 # Configure system DNS (eliminates need for manual /etc/hosts editing)
 spark-http-proxy configure-dns
 
-# View status and dashboard
+# View service status and peer forwarding
 spark-http-proxy status
+
+# Include the Compose container table
+spark-http-proxy status --verbose
 
 # Start with monitoring (Prometheus + Grafana)
 spark-http-proxy start-with-metrics
