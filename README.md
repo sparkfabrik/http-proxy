@@ -921,7 +921,7 @@ One discovery cycle checks both networks. It contacts only devices that pass the
 
 Discovery skips phones, tablets and TVs identified by their OS. Tailscale supplies OS in its status and NetBird records it at sign-in. Older NetBird snapshots still work. Sign in again to record device OS.
 
-When a probe fails, discovery doubles the delay between attempts up to one hour. The normal discovery interval and status freshness limits stay independent. `peers refresh` clears peer delays and immediately checks every eligible device.
+When a probe fails, discovery doubles the delay between attempts up to 15 minutes, and checks a device again as soon as it comes back online. The normal discovery interval and status freshness limits stay independent. `peers refresh` clears peer delays and immediately checks every eligible device.
 
 ### What the proxy trusts
 

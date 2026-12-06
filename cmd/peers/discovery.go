@@ -32,7 +32,7 @@ const (
 	probeTimeout = 2 * time.Second
 
 	// maxProbeBackoff caps the exponential wait for a failed peer probe.
-	maxProbeBackoff = time.Hour
+	maxProbeBackoff = 15 * time.Minute
 
 	// Traefik has to read the dynamic directory.
 	configFilePermissions = 0644
