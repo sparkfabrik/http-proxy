@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -58,6 +59,11 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		}
 		fmt.Fprintf(&b, "%s%senabled · trust: %s\n",
 			termfmt.OK.Render("●", color)+" "+termfmt.Header.Render(name, color), networkHeadingGap(name), cleanText(network.trustText(r.UpdatedAt)))
+		if network.Name == netbirdNetwork && network.SnapshotOwner != "" {
+			indent := strings.Repeat(" ", len("● ")+len("Tailscale")+2)
+			fmt.Fprintln(&b, indent+termfmt.Dim.Render("device list: "+snapshotLocation(), color))
+			fmt.Fprintln(&b, indent+termfmt.Dim.Render("added or removed a device? run on each machine: spark-http-proxy peers login netbird", color))
+		}
 
 		var candidates, others, mobile []PeerReport
 		for _, peer := range network.Peers {
@@ -253,7 +259,7 @@ func peerState(peer PeerReport, cycle time.Time) (termfmt.Style, string) {
 			state += " (retry " + reportDuration(wait) + ")"
 		}
 		return termfmt.Dim, "· " + state
-	case viaNetBird, mobileDevice:
+	case viaNetBird, mobileDevice, netbird.Offline:
 		return termfmt.Dim, "· " + state
 	case netbird.SavedIPDiffers, netbird.NotOnNetwork, overlapState:
 		return termfmt.Warning, "! " + state
@@ -270,7 +276,7 @@ func peerStateLabel(peer PeerReport) string {
 		return "proxy"
 	}
 	switch peer.State {
-	case netbird.SavedIPDiffers, netbird.NotOnNetwork, overlapState, viaNetBird, mobileDevice:
+	case netbird.SavedIPDiffers, netbird.NotOnNetwork, netbird.Offline, overlapState, viaNetBird, mobileDevice:
 		return peer.State
 	}
 	switch peer.Status {
@@ -350,8 +356,13 @@ func shortName(name, suffix string) string {
 
 func reportDuration(duration time.Duration) string {
 	duration = max(0, duration.Round(time.Second))
-	if duration >= 24*time.Hour {
+	switch {
+	case duration >= 24*time.Hour:
 		return fmt.Sprintf("%dd", duration/(24*time.Hour))
+	case duration >= time.Hour:
+		return fmt.Sprintf("%dh", duration/time.Hour)
+	case duration >= time.Minute:
+		return fmt.Sprintf("%dm", duration/time.Minute)
 	}
 	value := duration.String()
 	if strings.HasSuffix(value, "m0s") {
@@ -382,4 +393,23 @@ func cleanText(value string) string {
 		}
 		return r
 	}, value)
+}
+
+// snapshotLocation names the device list as the user sees it on the host. The
+// service only knows the path inside its container, so compose passes the host
+// directory in.
+func snapshotLocation() string {
+	dir := os.Getenv("HTTP_PROXY_HOST_STATE_DIR")
+	if dir == "" {
+		return "netbird-snapshot.json in the proxy state directory"
+	}
+	for _, home := range []string{"/home/", "/Users/"} {
+		if rest, ok := strings.CutPrefix(dir, home); ok {
+			if _, after, found := strings.Cut(rest, "/"); found {
+				dir = "~/" + after
+			}
+			break
+		}
+	}
+	return strings.TrimSuffix(dir, "/") + "/netbird-snapshot.json"
 }

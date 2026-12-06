@@ -689,6 +689,7 @@ func (d *discovery) writeReport(report *Report) error {
 		derivedStateFile(d.config.StateFile, "-all.txt"):                 []byte(report.render(now, false, true)),
 		derivedStateFile(d.config.StateFile, "-contacted.json"):          shortJSON,
 		derivedStateFile(d.config.StateFile, "-color.txt"):               []byte(report.render(now, true, false)),
+		derivedStateFile(d.config.StateFile, "-all-color.txt"):           []byte(report.render(now, true, true)),
 		derivedStateFile(d.config.StateFile, "-status"):                  []byte(report.status(false, false)),
 		derivedStateFile(d.config.StateFile, "-status-color"):            []byte(report.status(true, false)),
 		derivedStateFile(d.config.StateFile, "-status-historical"):       []byte(report.status(false, true)),
@@ -722,7 +723,7 @@ func (d *discovery) writeSummary(report *Report) error {
 	var machines strings.Builder
 	for _, network := range report.Networks {
 		for _, peer := range network.Peers {
-			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork || peer.State == mobileDevice {
+			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork || peer.State == netbird.Offline || peer.State == mobileDevice {
 				continue
 			}
 			considered++
@@ -830,7 +831,7 @@ func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 			network = &r.Networks[1]
 		}
 		network.Peers = append(network.Peers, peer)
-		if !peer.Contacted && peer.RetryAt.IsZero() && peer.State != netbird.NotOnNetwork {
+		if !peer.Contacted && peer.RetryAt.IsZero() && peer.State != netbird.NotOnNetwork && peer.State != netbird.Offline {
 			network.NotContacted++
 		}
 	}

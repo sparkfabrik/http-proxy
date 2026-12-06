@@ -22,6 +22,7 @@ const (
 	SavedIPDiffers = "saved IP differs"
 	NotOnNetwork   = "not on the network"
 	NotSaved       = "not in the device snapshot"
+	Offline        = "offline on NetBird"
 )
 
 // Status is the subset of NetBird v0.84.1's status --json output used for discovery.
@@ -42,8 +43,20 @@ type Status struct {
 }
 
 type Peer struct {
-	FQDN string `json:"fqdn"`
-	IP   string `json:"netbirdIp"`
+	FQDN   string `json:"fqdn"`
+	IP     string `json:"netbirdIp"`
+	Status string `json:"status"`
+}
+
+// Reachable reports a peer NetBird can carry traffic to: connected, or idle
+// with its connection opened on the first packet. A status-less document from
+// an older client counts as reachable.
+func (p Peer) Reachable() bool {
+	switch p.Status {
+	case "", "Connected", "Idle":
+		return true
+	}
+	return false
 }
 
 // Disconnected reports daemon states that explicitly say the VPN is down.
@@ -249,6 +262,8 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 			match.State = NotSaved
 		case expected.address != addr:
 			match.State = SavedIPDiffers
+		case !peer.Reachable():
+			match.State = Offline
 		}
 		matches = append(matches, match)
 		seen[name] = true

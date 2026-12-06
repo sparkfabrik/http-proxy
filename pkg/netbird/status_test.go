@@ -164,3 +164,11 @@ func TestMatchPeersRequiresValidIPv4Addresses(t *testing.T) {
 		})
 	}
 }
+
+func TestAPeerThatIsNotConnectedOrIdleIsOffline(t *testing.T) {
+	for status, want := range map[string]bool{"Connected": true, "Idle": true, "": true, "Connecting": false, "Disconnected": false} {
+		if got := (Peer{Status: status}).Reachable(); got != want {
+			t.Errorf("Reachable(%q) = %v, want %v", status, got, want)
+		}
+	}
+}

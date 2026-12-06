@@ -110,7 +110,7 @@ func skipOverlappingCandidates(candidates []candidate, ts *tailscale.Status, tsE
 	nbUnknown := nbErr != nil && !errors.Is(nbErr, os.ErrNotExist) && (nb == nil || !nb.Disconnected())
 
 	for i, peer := range candidates {
-		if peer.skipState == netbird.NotOnNetwork || peer.skipState == mobileDevice {
+		if peer.skipState == netbird.NotOnNetwork || peer.skipState == netbird.Offline || peer.skipState == mobileDevice {
 			continue
 		}
 		addr, err := netip.ParseAddr(peer.address)
@@ -172,6 +172,8 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 					c.skipReason, c.skipState = mobileDevice, mobileDevice
 				case match.State == netbird.SavedIPDiffers:
 					c.fix = "Run spark-http-proxy peers login netbird to update your device snapshot."
+				case match.State == netbird.Offline:
+					c.fix = "Connect NetBird on that device."
 				case match.State == netbird.NotOnNetwork:
 					c.fix = "Check NetBird on the saved device or run spark-http-proxy peers login netbird to update your device snapshot."
 				}
