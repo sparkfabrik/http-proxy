@@ -10,7 +10,7 @@ COPY pkg/ ./pkg/
 RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -v -o join-networks ./cmd/join-networks
 RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -v -o dns-server ./cmd/dns-server
 RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -v -o dinghy-layer ./cmd/dinghy-layer
-RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -v -o tailscale-peers ./cmd/tailscale-peers
+RUN GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0 go build -v -o peers ./cmd/peers
 
 FROM alpine:3.24@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 RUN apk add --no-cache ca-certificates
@@ -21,7 +21,7 @@ ARG GIT_VERSION=unknown
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/dns-server /usr/local/bin/dns-server
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/join-networks /usr/local/bin/join-networks
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/dinghy-layer /usr/local/bin/dinghy-layer
-COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/tailscale-peers /usr/local/bin/tailscale-peers
+COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/peers /usr/local/bin/peers
 
 # Save git version information to a file
 RUN echo "${GIT_VERSION}" > /.version

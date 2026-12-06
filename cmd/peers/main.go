@@ -1,4 +1,4 @@
-// Package main implements tailnet peer discovery: it asks a status source which
+// Package main implements peer discovery: it asks a status source which
 // machines belong to this user, reads the routing table each one publishes, and
 // forwards a hostname this machine does not serve to the machine that does.
 package main
@@ -17,13 +17,17 @@ import (
 )
 
 func main() {
+	if len(os.Args) != 2 || os.Args[1] != "serve" {
+		fmt.Fprintln(os.Stderr, "Usage: peers serve")
+		os.Exit(2)
+	}
 	cfg := config.LoadTailscale()
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "Invalid configuration: %v\n", err)
 		os.Exit(1)
 	}
 
-	log := logger.NewWithEnv("tailscale-peers")
+	log := logger.NewWithEnv("peers")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
@@ -35,15 +39,21 @@ func main() {
 	}
 
 	d := newDiscovery(cfg, log, source, httpProbe)
+	d.netbird = config.LoadNetBird()
+	if cfg.Source == config.TailscaleSourceSocket {
+		// The host can publish Tailscale status even when peer routing does
+		// not mount the daemon socket.
+		d.overlapSource = tailscale.NewFileSource(cfg.StatusFile, cfg.StatusMaxAge)
+	}
 
 	// Clears the routes a previous enabled run left behind.
-	if !cfg.Enabled {
+	if !cfg.Enabled && !d.netbird.Enabled {
 		log.Info("Peer routing is disabled",
 			"hint", "set HTTP_PROXY_TAILSCALE_ENABLED=true to enable it")
 		if err := d.reconcileConfigs(nil); err != nil {
 			log.Error("Failed to remove peer configuration", "error", err)
 		}
-		if err := d.writeReport(&Report{UpdatedAt: time.Now().UTC(), Source: cfg.Source}); err != nil {
+		if err := d.writeReport(d.newReport()); err != nil {
 			log.Error("Failed to write the peer report", "error", err)
 		}
 		<-ctx.Done()

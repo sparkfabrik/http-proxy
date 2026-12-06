@@ -122,3 +122,20 @@ func getEnvOrDefaultDuration(key string, defaultValue time.Duration) time.Durati
 	}
 	return parsed
 }
+
+// NetBirdConfig holds the two file inputs for NetBird peer routing.
+type NetBirdConfig struct {
+	Enabled      bool
+	StatusFile   string
+	StatusMaxAge time.Duration
+	SnapshotFile string
+}
+
+func LoadNetBird() NetBirdConfig {
+	return NetBirdConfig{
+		Enabled:      strings.EqualFold(os.Getenv("HTTP_PROXY_NETBIRD_ENABLED"), "true"),
+		StatusFile:   GetEnvOrDefault("HTTP_PROXY_NETBIRD_STATUS_FILE", "/state/netbird-status.json"),
+		StatusMaxAge: getEnvOrDefaultDuration("HTTP_PROXY_NETBIRD_STATUS_MAX_AGE", 10*time.Minute),
+		SnapshotFile: GetEnvOrDefault("HTTP_PROXY_NETBIRD_SNAPSHOT_FILE", "/state/netbird-snapshot.json"),
+	}
+}

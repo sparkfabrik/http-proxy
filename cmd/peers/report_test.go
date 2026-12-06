@@ -63,19 +63,18 @@ func TestRenderSummarisesInOneLine(t *testing.T) {
 
 func TestRenderLeadsWithASourceFailure(t *testing.T) {
 	report := testReport()
-	report.SourceError = "dial unix /var/run/tailscale/tailscaled.sock: no such file"
+	report.SourceError = "status unavailable"
 	report.Peers = nil
 
 	rendered := report.Render()
 
-	if !strings.Contains(rendered, "the tailnet status could not be read") {
-		t.Errorf("rendered report does not lead with the source failure:\n%s", rendered)
+	for _, want := range []string{"Source failure (status unavailable)", "Retried every 10s"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("report lacks %q:\n%s", want, rendered)
+		}
 	}
-	if !strings.Contains(rendered, "not an empty tailnet") {
-		t.Errorf("rendered report does not distinguish a failure from an empty tailnet:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "retried every 10s") {
-		t.Errorf("rendered report does not say the source is retried:\n%s", rendered)
+	if strings.Contains(rendered, "No other devices found") {
+		t.Errorf("source failure was rendered as an empty network:\n%s", rendered)
 	}
 }
 
@@ -85,7 +84,7 @@ func TestRenderReportsAnUnreadableLocalTable(t *testing.T) {
 
 	rendered := report.Render()
 
-	if !strings.Contains(rendered, "previous peer routes were kept") {
+	if !strings.Contains(rendered, "Previous peer routes were kept only for addresses that still passed") {
 		t.Errorf("rendered report does not explain what happened to the routes:\n%s", rendered)
 	}
 }

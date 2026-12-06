@@ -47,8 +47,9 @@ type node struct {
 // Status is the tailnet status document, the one `tailscale status --json`
 // prints and the daemon's local API returns.
 type Status struct {
-	Self *node            `json:"Self"`
-	Peer map[string]*node `json:"Peer"`
+	BackendState string           `json:"BackendState"`
+	Self         *node            `json:"Self"`
+	Peer         map[string]*node `json:"Peer"`
 
 	// UpdatedAt is when the document was produced, set by the source: the
 	// document itself does not say.

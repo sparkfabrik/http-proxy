@@ -12,47 +12,66 @@ import (
 func (r *Report) Render() string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "Tailnet peers, from the cycle at %s\n", r.UpdatedAt.Format(time.RFC3339))
-	fmt.Fprintf(&b, "Source: %s", r.Source)
-	if !r.SourceUpdatedAt.IsZero() {
-		fmt.Fprintf(&b, ", tailnet status produced at %s", r.SourceUpdatedAt.Format(time.RFC3339))
-	}
-	b.WriteString("\n\n")
-
-	if r.SourceError != "" {
-		// Printed before the table.
-		fmt.Fprintf(&b, "No machines were considered: the tailnet status could not be read (%s).\n", r.SourceError)
-		fmt.Fprintf(&b, "This is the status source failing, not an empty tailnet. It is retried every %s.\n", r.RefreshInterval)
-		return b.String()
-	}
-
+	fmt.Fprintf(&b, "Peer routing, from the cycle at %s\n", r.UpdatedAt.Format(time.RFC3339))
 	if r.LocalError != "" {
-		fmt.Fprintf(&b, "The local routing table could not be read (%s), so the previous peer routes were kept.\n", r.LocalError)
-		fmt.Fprintf(&b, "No machine was probed this cycle, so this is not a verdict on any of them. It is usual for a few seconds after a restart, while the proxy is still starting.%s\n\n", r.retryHint())
-		b.WriteString(renderTable(r.Peers, r.UpdatedAt))
-		return b.String()
+		fmt.Fprintf(&b, "The local routing table could not be read (%s). Previous peer routes were kept only for addresses that still passed this cycle's trust checks.%s\n", r.LocalError, r.retryHint())
+		if r.LocalFix != "" {
+			fmt.Fprintf(&b, "%s\n", r.LocalFix)
+		}
 	}
 
-	if len(r.Peers) == 0 {
-		b.WriteString("No other machines are on this tailnet.\n")
-		return b.String()
+	networks := r.Networks
+	if len(networks) == 0 {
+		networks = []NetworkReport{{
+			Name: tailscaleNetwork, Enabled: true, Trust: "same Tailscale user",
+			Source: r.Source, SourceUpdatedAt: r.SourceUpdatedAt, SourceError: r.SourceError, Peers: r.Peers,
+		}}
 	}
-
-	b.WriteString(renderTable(r.Peers, r.UpdatedAt))
-	b.WriteString("\n")
-	b.WriteString(renderSummary(r.Peers))
-
-	if rejected := rejectedRules(r.Peers); len(rejected) > 0 {
-		b.WriteString("\nRules refused for not naming a host on every alternative:\n")
-		for _, line := range rejected {
-			fmt.Fprintf(&b, "  %s\n", line)
+	for _, network := range networks {
+		fmt.Fprintf(&b, "\n%s\n", network.Name)
+		if !network.Enabled {
+			b.WriteString("Disabled\n")
+			continue
+		}
+		fmt.Fprintf(&b, "Enabled. Trust: %s. Source: %s", network.Trust, network.Source)
+		if !network.SourceUpdatedAt.IsZero() {
+			label := "status"
+			if network.Name == tailscaleNetwork {
+				label = "tailnet status"
+			}
+			fmt.Fprintf(&b, ", %s produced at %s", label, network.SourceUpdatedAt.Format(time.RFC3339))
+		}
+		fmt.Fprintf(&b, "\nPeers not contacted: %d\n", network.NotContacted)
+		if network.SnapshotAge != "" {
+			fmt.Fprintf(&b, "Snapshot for %s, age %s\n", network.SnapshotOwner, network.SnapshotAge)
+		}
+		if network.SourceError != "" {
+			fmt.Fprintf(&b, "Source failure (%s). Retried every %s.\n", network.SourceError, r.RefreshInterval)
+			fmt.Fprintf(&b, "%s\n", network.Fix)
+		} else if len(network.Peers) == 0 {
+			b.WriteString("No other devices found.\n")
+		}
+		b.WriteString(renderTable(network.Peers, r.UpdatedAt))
+		if len(network.Peers) > 0 && r.LocalError == "" {
+			b.WriteString(renderSummary(network.Peers))
+		}
+		if rejected := rejectedRules(network.Peers); len(rejected) > 0 {
+			b.WriteString("\nRules refused for not naming a host on every alternative:\n")
+			for _, line := range rejected {
+				fmt.Fprintf(&b, "  %s\n", line)
+			}
 		}
 	}
 
 	if len(r.Collisions) > 0 {
 		b.WriteString("\nHostnames claimed more than once:\n")
 		for _, collision := range r.Collisions {
-			fmt.Fprintf(&b, "  %s is served by %s, and also offered by %s\n", collision.Host, collision.ServedBy, collision.AlsoOn)
+			winner, other := collision.ServedBy, collision.AlsoOn
+			if collision.ServedByNetwork != "" && collision.ServedByNetwork != collision.AlsoOnNetwork {
+				winner += " (" + collision.ServedByNetwork + ")"
+				other += " (" + collision.AlsoOnNetwork + ")"
+			}
+			fmt.Fprintf(&b, "  %s is served by %s, and also offered by %s\n", collision.Host, winner, other)
 		}
 	}
 
@@ -113,6 +132,17 @@ var knownStatuses = map[string]bool{
 // a status added later cannot appear as a bare reason or as nothing.
 func peerStatusCell(peer PeerReport, cycle time.Time) string {
 	detail := peerDetail(peer, cycle)
+	if peer.State != "" {
+		if peer.Reason == "" && len(peer.Hosts) == 0 {
+			detail = peer.State
+		} else if detail != peer.State {
+			detail = peer.State + " (" + detail + ")"
+		}
+		if peer.Fix != "" {
+			detail += ". " + peer.Fix
+		}
+		return detail
+	}
 	if knownStatuses[peer.Status] {
 		return detail
 	}

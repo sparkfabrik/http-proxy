@@ -15,6 +15,7 @@ import (
 
 	"github.com/sparkfabrik/http-proxy/pkg/config"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
+	"github.com/sparkfabrik/http-proxy/pkg/netbird"
 	"github.com/sparkfabrik/http-proxy/pkg/tailscale"
 	"github.com/sparkfabrik/http-proxy/pkg/traefikapi"
 	"gopkg.in/yaml.v3"
@@ -60,9 +61,12 @@ type probeFunc func(ctx context.Context, baseURL string) (traefikapi.Result, err
 // node key, which is unique per machine.
 type candidate struct {
 	id         string
+	network    string
 	name       string
 	address    string
 	skipReason string
+	skipState  string
+	fix        string
 }
 
 // probeState is what is known about a machine between cycles.
@@ -80,19 +84,24 @@ type Report struct {
 	RefreshInterval string    `json:"refreshInterval"`
 	Source          string    `json:"source"`
 	// SourceUpdatedAt is when the status document the cycle used was produced.
-	SourceUpdatedAt time.Time    `json:"sourceUpdatedAt,omitzero"`
-	SourceError     string       `json:"sourceError,omitempty"`
-	LocalError      string       `json:"localError,omitempty"`
-	Peers           []PeerReport `json:"peers"`
-	Collisions      []Collision  `json:"collisions,omitempty"`
+	SourceUpdatedAt time.Time       `json:"sourceUpdatedAt,omitzero"`
+	SourceError     string          `json:"sourceError,omitempty"`
+	LocalError      string          `json:"localError,omitempty"`
+	Peers           []PeerReport    `json:"peers"`
+	Collisions      []Collision     `json:"collisions,omitempty"`
+	Networks        []NetworkReport `json:"networks"`
+	LocalFix        string          `json:"localFix,omitempty"`
 }
 
 // PeerReport is one machine's contribution, or why it made none.
 type PeerReport struct {
-	Name    string `json:"name"`
-	Address string `json:"address,omitempty"`
-	Status  string `json:"status"`
-	Reason  string `json:"reason,omitempty"`
+	Name      string `json:"name"`
+	Address   string `json:"address,omitempty"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+	State     string `json:"state,omitempty"`
+	Fix       string `json:"fix,omitempty"`
+	Contacted bool   `json:"contacted"`
 	// RetryAt is always after the cycle that produced the report.
 	RetryAt time.Time `json:"retryAt,omitzero"`
 	Hosts   []string  `json:"hosts,omitempty"`
@@ -102,9 +111,11 @@ type PeerReport struct {
 
 // Collision names the machine serving a hostname and the one that also offered it.
 type Collision struct {
-	Host     string `json:"host"`
-	ServedBy string `json:"servedBy"`
-	AlsoOn   string `json:"alsoOn"`
+	Host            string `json:"host"`
+	ServedBy        string `json:"servedBy"`
+	AlsoOn          string `json:"alsoOn"`
+	ServedByNetwork string `json:"servedByNetwork,omitempty"`
+	AlsoOnNetwork   string `json:"alsoOnNetwork,omitempty"`
 }
 
 // discovery holds one cycle's collaborators and the state that outlives it.
@@ -116,6 +127,9 @@ type discovery struct {
 	states map[string]*probeState
 	now    func() time.Time
 
+	netbird       config.NetBirdConfig
+	overlapSource tailscale.Source
+	applied       map[string]ownedRoutes
 	sourceFailing bool
 }
 
@@ -134,7 +148,7 @@ func newDiscovery(cfg *config.TailscaleConfig, log *logger.Logger, source tailsc
 func httpProbe(ctx context.Context, baseURL string) (traefikapi.Result, error) {
 	client := traefikapi.NewWithTimeout(baseURL, probeTimeout)
 
-	declared, err := client.Declares(ctx)
+	declared, installationID, err := client.Declaration(ctx)
 	if err != nil {
 		return traefikapi.Result{}, err
 	}
@@ -143,72 +157,102 @@ func httpProbe(ctx context.Context, baseURL string) (traefikapi.Result, error) {
 	}
 
 	routers, err := client.Routers(ctx)
-	if err != nil {
-		return traefikapi.Result{}, err
-	}
-	return traefikapi.Routes(routers), nil
+	result := traefikapi.Routes(routers)
+	result.InstallationID = installationID
+	return result, err
 }
 
 // runCycle discovers, probes, resolves ownership and rewrites the configuration.
 func (d *discovery) runCycle(ctx context.Context) *Report {
-	report := &Report{
-		UpdatedAt:       d.now().UTC(),
-		Enabled:         true,
-		RefreshInterval: d.config.RefreshInterval.String(),
-		Source:          d.config.Source,
-	}
+	report := d.newReport()
+	candidates := d.discoverNetworks(ctx, report)
+	d.withdrawIneligible(candidates)
 
-	candidates, sourceUpdatedAt, sourceErr := d.discover(ctx)
-	report.SourceUpdatedAt = sourceUpdatedAt
-	if sourceErr != nil {
-		report.SourceError = sourceErr.Error()
-	}
-
-	// Writes nothing and keeps the previous files without the local table.
 	local, err := d.localHosts(ctx)
 	if err != nil {
 		report.LocalError = err.Error()
-		d.logger.Error("Failed to read the local routing table, keeping the previous peer routes",
-			"error", err, "url", d.config.LocalAPIURL)
-		report.Peers = candidateReports(candidates)
+		report.LocalFix = "Check spark-http-proxy logs traefik, then run spark-http-proxy peers refresh."
+		d.logger.Error("Failed to read the local routing table", "error", err, "url", d.config.LocalAPIURL)
+		// During a local API outage, only keep already applied routes whose
+		// peer and address still pass the current cycle's trust and overlap checks.
+		results := make([]probeResult, 0, len(candidates))
+		for _, c := range candidates {
+			reason := c.skipReason
+			if reason == "" {
+				reason = "not probed this cycle"
+			}
+			results = append(results, probeResult{candidate: c, status: statusSkipped, state: c.skipState, reason: reason})
+		}
+		var retained []ownedRoutes
+		for _, previous := range d.applied {
+			retained = append(retained, previous)
+		}
+		report.recordPeers(results, retained)
 		return report
 	}
 
 	probed := d.probeCandidates(ctx, candidates)
+	mergeInstallations(probed)
 	owned, collisions := resolveOwnership(probed, local)
 
-	keep := make(map[string]struct{}, len(owned))
+	applied := make(map[string]ownedRoutes, len(owned))
+	var forwarding []ownedRoutes
 	for _, result := range owned {
 		if len(result.routes) == 0 || result.slug == "" {
 			continue
 		}
 		fileName := peerConfigFileName(result.slug)
-
-		// Reserved before the write: a failed write must not withdraw the last
-		// good configuration.
-		keep[fileName] = struct{}{}
-
 		if err := d.writeConfig(fileName, peerTraefikConfig(result.slug, result.address, result.routes)); err != nil {
 			d.logger.Error("Failed to write peer configuration", "error", err, "peer", result.name)
+			previous := d.applied[fileName]
+			if previous.id != result.id || previous.address != result.address || !slices.Equal(previous.hosts, result.hosts) {
+				continue
+			}
+			result = previous
 		}
+		applied[fileName] = result
+		forwarding = append(forwarding, result)
 	}
 
-	if err := d.reconcileConfigs(keep); err != nil {
-		d.logger.Error("Failed to reconcile peer configuration", "error", err)
-	}
-
-	report.Peers = peerReports(probed, owned)
+	d.applied = applied
+	d.reconcileApplied()
+	report.recordPeers(probed, forwarding)
 	report.Collisions = collisions
 	return report
 }
 
-// discover returns the machines to consider and when their document was
-// produced, and returns none when the source produces no document.
-func (d *discovery) discover(ctx context.Context) ([]candidate, time.Time, error) {
+// Withdraw stale trust before waiting on any API, including the local one.
+func (d *discovery) withdrawIneligible(candidates []candidate) {
+	eligible := make(map[string]string, len(candidates))
+	for _, c := range candidates {
+		if c.skipReason == "" {
+			eligible[c.id] = c.address
+		}
+	}
+	for file, previous := range d.applied {
+		if eligible[previous.id] != previous.address {
+			delete(d.applied, file)
+		}
+	}
+	d.reconcileApplied()
+}
+
+func (d *discovery) reconcileApplied() {
+	keep := make(map[string]struct{}, len(d.applied))
+	for file := range d.applied {
+		keep[file] = struct{}{}
+	}
+	if err := d.reconcileConfigs(keep); err != nil {
+		d.logger.Error("Failed to reconcile peer configuration", "error", err)
+	}
+}
+
+// discover reads the Tailscale status and applies the same-user filter.
+func (d *discovery) discover(ctx context.Context) ([]candidate, *tailscale.Status, error) {
 	status, err := d.source.Status(ctx)
 	if err != nil {
 		d.reportSourceFailure(err)
-		return nil, time.Time{}, err
+		return nil, nil, err
 	}
 	d.reportSourceRecovery()
 
@@ -217,12 +261,13 @@ func (d *discovery) discover(ctx context.Context) ([]candidate, time.Time, error
 	for _, peer := range peers {
 		candidates = append(candidates, candidate{
 			id:         peer.ID,
+			network:    tailscaleNetwork,
 			name:       peer.Name,
 			address:    peer.Address,
 			skipReason: peer.SkipReason,
 		})
 	}
-	return sortCandidates(candidates), status.UpdatedAt.UTC(), nil
+	return candidates, status, nil
 }
 
 // reportSourceFailure logs a failing source once, then stops repeating it.
@@ -255,11 +300,14 @@ func sortCandidates(candidates []candidate) []candidate {
 // probeResult is what one machine gave this cycle.
 type probeResult struct {
 	candidate
-	status   string
-	reason   string
-	retryAt  time.Time
-	routes   []traefikapi.Route
-	rejected []string
+	status         string
+	state          string
+	reason         string
+	retryAt        time.Time
+	contacted      bool
+	installationID string
+	routes         []traefikapi.Route
+	rejected       []string
 }
 
 func (d *discovery) probeCandidates(ctx context.Context, candidates []candidate) []probeResult {
@@ -273,7 +321,7 @@ func (d *discovery) probeCandidates(ctx context.Context, candidates []candidate)
 func (d *discovery) probeCandidate(ctx context.Context, c candidate) probeResult {
 	if c.skipReason != "" {
 		delete(d.states, c.id)
-		return probeResult{candidate: c, status: statusSkipped, reason: c.skipReason}
+		return probeResult{candidate: c, status: statusSkipped, state: c.skipState, reason: c.skipReason}
 	}
 
 	state := d.states[c.id]
@@ -289,7 +337,10 @@ func (d *discovery) probeCandidate(ctx context.Context, c candidate) probeResult
 	result, err := d.probe(ctx, fmt.Sprintf("http://%s:%d", c.address, peerAPIPort))
 	if err != nil {
 		status := d.recordFailure(c, err)
-		return probeResult{candidate: c, status: status, reason: err.Error(), retryAt: d.states[c.id].nextAttempt.UTC()}
+		return probeResult{
+			candidate: c, status: status, reason: err.Error(), retryAt: d.states[c.id].nextAttempt.UTC(),
+			contacted: true, installationID: result.InstallationID,
+		}
 	}
 
 	for _, rule := range result.Rejected {
@@ -299,7 +350,10 @@ func (d *discovery) probeCandidate(ctx context.Context, c candidate) probeResult
 	}
 
 	delete(d.states, c.id)
-	return probeResult{candidate: c, status: statusOK, routes: result.Routes, rejected: result.Rejected}
+	return probeResult{
+		candidate: c, status: statusOK, routes: result.Routes, rejected: result.Rejected,
+		contacted: true, installationID: result.InstallationID,
+	}
 }
 
 // recordFailure pushes a failing machine further out and reports its status.
@@ -352,8 +406,9 @@ type ownedRoutes struct {
 
 // owner is the machine holding a hostname.
 type owner struct {
-	id   string
-	name string
+	id      string
+	name    string
+	network string
 }
 
 // resolveOwnership drops routes for a hostname already served and reports each
@@ -361,6 +416,7 @@ type owner struct {
 func resolveOwnership(results []probeResult, local *localRoutes) ([]ownedRoutes, []Collision) {
 	owners := make(map[string]owner)
 	slugs := make(map[string]string)
+	netbirdSlugs := make(map[string]string)
 	owned := make([]ownedRoutes, 0, len(results))
 	var collisions []Collision
 
@@ -369,21 +425,31 @@ func resolveOwnership(results []probeResult, local *localRoutes) ([]ownedRoutes,
 			continue
 		}
 
+		var slug string
+		if result.network == netbirdNetwork {
+			// A double hyphen cannot occur in a legacy Tailscale slug.
+			slug = "netbird--" + uniqueSlug(netbirdSlugs, result.id, result.name, result.address)
+		} else {
+			slug = uniqueSlug(slugs, result.id, result.name, result.address)
+		}
 		machine := ownedRoutes{
 			id:      result.id,
 			name:    result.name,
-			slug:    uniqueSlug(slugs, result.id, result.name, result.address),
+			slug:    slug,
 			address: result.address,
 		}
 
 		for _, route := range result.routes {
 			if host, holder, taken := claimedElsewhere(route.Hosts, local, owners, result.id); taken {
-				collisions = append(collisions, Collision{Host: host, ServedBy: holder, AlsoOn: result.name})
+				collisions = append(collisions, Collision{
+					Host: host, ServedBy: holder.name, ServedByNetwork: holder.network,
+					AlsoOn: result.name, AlsoOnNetwork: result.network,
+				})
 				continue
 			}
 			for _, host := range route.Hosts {
 				if _, claimed := owners[host.Value]; !claimed {
-					owners[host.Value] = owner{id: result.id, name: result.name}
+					owners[host.Value] = owner{id: result.id, name: result.name, network: result.network}
 					machine.hosts = append(machine.hosts, host.Value)
 				}
 			}
@@ -398,16 +464,16 @@ func resolveOwnership(results []probeResult, local *localRoutes) ([]ownedRoutes,
 
 // claimedElsewhere reports the first hostname another machine already serves,
 // counting a machine's own second claim as its own.
-func claimedElsewhere(hosts []traefikapi.Host, local *localRoutes, owners map[string]owner, machineID string) (string, string, bool) {
+func claimedElsewhere(hosts []traefikapi.Host, local *localRoutes, owners map[string]owner, machineID string) (string, owner, bool) {
 	for _, host := range hosts {
 		if local != nil && local.serves(host) {
-			return host.Value, localOwner, true
+			return host.Value, owner{name: localOwner}, true
 		}
 		if holder, claimed := owners[host.Value]; claimed && holder.id != machineID {
-			return host.Value, holder.name, true
+			return host.Value, holder, true
 		}
 	}
-	return "", "", false
+	return "", owner{}, false
 }
 
 // localRoutes is what this machine serves: literal hostnames and compiled
@@ -603,55 +669,42 @@ func (d *discovery) writeReport(report *Report) error {
 }
 
 // writeFileAtomically writes through a temporary file and a rename.
-// writeSummary records what `status` reads: a state token, three counts, and a
-// line per forwarding machine. A cycle that probed nothing keeps the previous
-// counts and machines, because those routes are still in place.
+// writeSummary records what the current CLI reads.
 func (d *discovery) writeSummary(report *Report) error {
 	path := summaryStateFile(d.config.StateFile)
-
 	if report.LocalError != "" {
-		previous, err := os.ReadFile(path)
-		if err != nil {
-			// Absent means there is nothing to carry. Anything else means the
-			// routes are still in place and must not be written away as zeroes.
-			if !os.IsNotExist(err) {
-				return fmt.Errorf("failed to read the previous summary %s: %w", path, err)
-			}
-			return writeFileAtomically(path, []byte("aborted\n0 0\n"), stateFilePermissions)
+		// During an aborted cycle, preserve an existing summary that cannot be read.
+		if _, err := os.ReadFile(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to read the previous summary %s: %w", path, err)
 		}
-		return writeFileAtomically(path, retokenise(previous, "aborted"), stateFilePermissions)
 	}
 
 	var b strings.Builder
-	var probed int
+	var considered, contacted int
 	var machines strings.Builder
-	for _, peer := range report.Peers {
-		// A skipped machine was never contacted, so nothing about it is known.
-		if peer.Status != statusSkipped {
-			probed++
+	for _, network := range report.Networks {
+		for _, peer := range network.Peers {
+			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork {
+				continue
+			}
+			considered++
+			if peer.Contacted {
+				contacted++
+			}
+			if len(peer.Hosts) != 0 {
+				fmt.Fprintf(&machines, "%s\t%s\n", peer.Name, strings.Join(peer.Hosts, ","))
+			}
 		}
-		if peer.Status != statusOK || len(peer.Hosts) == 0 {
-			continue
-		}
-		fmt.Fprintf(&machines, "%s\t%s\n", peer.Name, strings.Join(peer.Hosts, ","))
 	}
 
-	// Only what the rows cannot say. How many machines forward, and how many
-	// hostnames they carry, is the rows counted.
-	b.WriteString("ok\n")
-	fmt.Fprintf(&b, "%d %d\n", len(report.Peers), probed)
+	if report.LocalError != "" {
+		b.WriteString("aborted\n")
+	} else {
+		b.WriteString("ok\n")
+	}
+	fmt.Fprintf(&b, "%d %d\n", considered, contacted)
 	b.WriteString(machines.String())
-
 	return writeFileAtomically(path, []byte(b.String()), stateFilePermissions)
-}
-
-// retokenise replaces the state token on the first line, keeping the rest.
-func retokenise(summary []byte, token string) []byte {
-	_, rest, found := strings.Cut(string(summary), "\n")
-	if !found {
-		return []byte(token + "\n")
-	}
-	return []byte(token + "\n" + rest)
 }
 
 func writeFileAtomically(path string, data []byte, permissions os.FileMode) error {
@@ -699,37 +752,41 @@ func (d *discovery) reconcileConfigs(keep map[string]struct{}) error {
 }
 
 // candidateReports describes machines not probed this cycle.
-func candidateReports(candidates []candidate) []PeerReport {
-	reports := make([]PeerReport, 0, len(candidates))
-	for _, c := range candidates {
-		status := statusSkipped
-		reason := c.skipReason
-		if reason == "" {
-			reason = "not probed this cycle"
-		}
-		reports = append(reports, PeerReport{Name: c.name, Address: c.address, Status: status, Reason: reason})
-	}
-	return reports
-}
-
-// peerReports pairs what each machine answered with what it contributed.
-func peerReports(results []probeResult, owned []ownedRoutes) []PeerReport {
+// recordPeers pairs each outcome with the routes that are on disk.
+func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 	hosts := make(map[string][]string, len(owned))
 	for _, machine := range owned {
 		hosts[machine.id] = machine.hosts
 	}
 
-	reports := make([]PeerReport, 0, len(results))
 	for _, result := range results {
-		reports = append(reports, PeerReport{
-			Name:          result.name,
-			Address:       result.address,
-			Status:        result.status,
-			Reason:        result.reason,
-			RetryAt:       result.retryAt,
-			Hosts:         hosts[result.id],
-			RejectedRules: result.rejected,
-		})
+		peer := PeerReport{
+			Name: result.name, Address: result.address, Status: result.status,
+			State: result.state, Reason: result.reason, Fix: result.fix, Contacted: result.contacted,
+			RetryAt: result.retryAt, Hosts: hosts[result.id], RejectedRules: result.rejected,
+		}
+		switch {
+		case len(peer.Hosts) > 0:
+			peer.State = "forwarding"
+		case peer.Status == statusOK:
+			peer.State = "proxy no hostnames"
+		case !peer.RetryAt.IsZero():
+			peer.State = "no proxy/retry"
+			peer.Fix = "Check spark-http-proxy status on that device."
+		case peer.State == "":
+			peer.State = statusSkipped
+		}
+		if peer.Fix == "" && len(peer.RejectedRules) > 0 {
+			peer.Fix = "Add a hostname to every alternative of the router rule on that device."
+		}
+		network := &r.Networks[0]
+		if result.network == netbirdNetwork {
+			network = &r.Networks[1]
+		}
+		network.Peers = append(network.Peers, peer)
+		if !peer.Contacted && peer.State != netbird.NotOnNetwork {
+			network.NotContacted++
+		}
 	}
-	return reports
+	r.Peers = r.Networks[0].Peers
 }

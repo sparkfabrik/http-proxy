@@ -57,10 +57,11 @@ func (f fakeSource) Status(context.Context) (*tailscale.Status, error) {
 
 // fakeProbe answers per base URL; a machine with no entry runs no proxy.
 type fakeProbe struct {
-	routes   map[string][]traefikapi.Route
-	rejected map[string][]string
-	errs     map[string]error
-	calls    []string
+	routes          map[string][]traefikapi.Route
+	rejected        map[string][]string
+	errs            map[string]error
+	calls           []string
+	installationIDs map[string]string
 }
 
 func (f *fakeProbe) probe(_ context.Context, baseURL string) (traefikapi.Result, error) {
@@ -72,7 +73,7 @@ func (f *fakeProbe) probe(_ context.Context, baseURL string) (traefikapi.Result,
 	if !found {
 		return traefikapi.Result{}, fmt.Errorf("%w: connection refused", traefikapi.ErrUnreachable)
 	}
-	return traefikapi.Result{Routes: routes, Rejected: f.rejected[baseURL]}, nil
+	return traefikapi.Result{Routes: routes, Rejected: f.rejected[baseURL], InstallationID: f.installationIDs[baseURL]}, nil
 }
 
 func hostRoute(host string) traefikapi.Route {

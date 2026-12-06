@@ -2,9 +2,11 @@ package traefikapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -312,5 +314,60 @@ func TestHostConstrained(t *testing.T) {
 				t.Errorf("hostConstrained(%q) = %v, want %v", tt.rule, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDeclarationReadsInstallationIdentifierAndAcceptsLegacy(t *testing.T) {
+	for _, header := range []string{"installation-a", "1", ""} {
+		t.Run(header, func(t *testing.T) {
+			body := fmt.Sprintf(`[{"name":"spark-http-proxy@file","provider":"file","status":"enabled","headers":{"customResponseHeaders":{"x-spark-http-proxy":%q}}}]`, header)
+			server := httptest.NewServer(declarationHandler(body))
+			defer server.Close()
+			ok, id, err := NewWithTimeout(server.URL, time.Second).Declaration(t.Context())
+			want := header
+			if header == "1" {
+				want = ""
+			}
+			if !ok || id != want || err != nil {
+				t.Fatalf("Declaration() = %v, %q, %v, want true, %q, nil", ok, id, err, want)
+			}
+		})
+	}
+}
+
+func TestProbeDoesNotFollowRedirectsOrUseProxyEnvironment(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("contacted a redirect or proxy target")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer target.Close()
+	t.Setenv("HTTP_PROXY", target.URL)
+	t.Setenv("http_proxy", target.URL)
+	t.Setenv("HTTPS_PROXY", target.URL)
+	t.Setenv("https_proxy", target.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer origin.Close()
+
+	client := NewWithTimeout(origin.URL, time.Second)
+	// Go already bypasses proxies for loopback. Check the proxy callback with
+	// a non-loopback URL without issuing a request to an external address.
+	request := httptest.NewRequest(http.MethodGet, "http://192.0.2.1", nil)
+	transport, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("probe has no dedicated HTTP transport: %T", client.httpClient.Transport)
+	}
+	if transport.Proxy != nil {
+		if proxy, err := transport.Proxy(request); proxy != nil || err != nil {
+			t.Fatalf("probe proxy lookup = %v, %v", proxy, err)
+		}
+	}
+	_, err := client.Routers(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "status 302") {
+		t.Fatalf("redirect response = %v, want the original 302", err)
 	}
 }
