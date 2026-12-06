@@ -129,8 +129,8 @@ func TestBothNetworksShareOwnershipAndReportTrust(t *testing.T) {
 			t.Errorf("peer %+v, want state %q", p, tc.state)
 		}
 	}
-	out := saved.Render()
-	for _, want := range []string{"tailscale", "netbird", "Snapshot for Paolo", "Peers not contacted: 2", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (netbird)", "machine-b (tailscale)"} {
+	out := report.Render()
+	for _, want := range []string{"Tailscale", "NetBird", "saved devices of Paolo", "3 of your devices", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (netbird)", "machine-b (tailscale)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
@@ -187,6 +187,7 @@ func TestOverlapUsesBothStatusesEvenWithOneRoutingNetworkDisabled(t *testing.T) 
 			tsStatus := `{"BackendState":"Running","Self":{"UserID":1},
 				"Peer":{
 					"overlap":{"HostName":"inside","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.2"]},
+					"other-user":{"HostName":"other-user","Online":true,"UserID":2,"TailscaleIPs":["100.64.0.11"]},
 					"outside":{"HostName":"outside","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.32"]}
 				}}`
 			cfg := &config.TailscaleConfig{Enabled: disabled != tailscaleNetwork}
@@ -213,6 +214,10 @@ func TestOverlapUsesBothStatusesEvenWithOneRoutingNetworkDisabled(t *testing.T) 
 				if peer.State != overlapState || !strings.Contains(peer.Reason, "100.64.0.0/28") || peer.Fix == "" {
 					t.Errorf("Tailscale overlap result = %+v", peer)
 				}
+				if strings.Contains(report.Render(), "other-user") || slices.Contains(probe.calls, peerURL("100.64.0.11")) {
+					t.Errorf("untrusted overlapping peer reached the default view or was probed: %v", probe.calls)
+				}
+				requireReportText(t, report.render(report.UpdatedAt, false, true), "other-user", "belongs to another user · address is in both")
 				if !slices.Contains(probe.calls, peerURL("100.64.0.32")) {
 					t.Errorf("non-overlapping Tailscale peer was skipped: %v", probe.calls)
 				}
@@ -373,10 +378,9 @@ func TestUnknownNetBirdRangeWithdrawsTailscaleRoutesInsideCGNAT(t *testing.T) {
 				}
 				return
 			}
-			rendered := report.contactedOnly()
 			if !os.IsNotExist(err) || peer.Contacted || slices.Contains(probe.calls, peerURL("100.64.0.2")) ||
 				peer.State != overlapState || !strings.Contains(peer.Reason, "NetBird's IPv4 range is unknown") ||
-				peer.Fix == "" || !strings.Contains(rendered.Render(), tt.want) {
+				peer.Fix == "" || !strings.Contains(report.Render(), tt.want) {
 				t.Errorf("Tailscale did not fail closed: peer %+v, calls %v, route stat %v", peer, probe.calls, err)
 			}
 		})
@@ -429,5 +433,77 @@ func TestFailedNetBirdProbeDoesNotMergeTailscaleInstallation(t *testing.T) {
 	mergeInstallations(results)
 	if results[0].status != statusOK || results[0].state == viaNetBird {
 		t.Fatalf("a NetBird route table failure suppressed Tailscale: %+v", results[0])
+	}
+}
+
+func TestPhonesAndTVsAreNeverProbed(t *testing.T) {
+	tsStatus := `{"BackendState":"Running","Self":{"UserID":1},
+		"Peer":{
+			"phone":{"HostName":"work-phone.peers.example.test","OS":"iOS","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.2"]},
+			"desktop":{"HostName":"mac-mini.peers.example.test","OS":"macOS","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.3"]}
+		}}`
+	nbStatus := `{"daemonStatus":"Connected","netbirdIp":"10.250.0.1/16","management":{"url":"https://vpn.test"},
+		"peers":{"total":2,"details":[
+			{"fqdn":"living-room-tv.example.test","netbirdIp":"10.250.0.2"},
+			{"fqdn":"dev-desktop.example.test","netbirdIp":"10.250.0.3"}
+		]}}`
+	snapshot := `{"owner":"developer@example.test","userId":"subject","managementUrl":"https://vpn.test","createdAt":%q,"devices":[
+		{"name":"local.example.test","ip":"10.250.0.1","os":"Linux"},
+		{"name":"living-room-tv.example.test","ip":"10.250.0.2","os":"tvOS 18.0"},
+		{"name":"dev-desktop.example.test","ip":"10.250.0.3"}
+	]}`
+	cfg := &config.TailscaleConfig{Enabled: true, Source: "socket", RefreshInterval: time.Minute}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": nil,
+		peerURL("100.64.0.2"):    nil,
+		peerURL("10.250.0.2"):    nil,
+		peerURL("10.250.0.3"):    nil,
+	}}
+	d := testDiscovery(t, cfg, fakeSource{document: tsStatus}, probe)
+	configureNetBird(t, d, true, nbStatus, snapshot)
+	cycle := time.Date(2026, 12, 6, 14, 45, 41, 0, time.UTC)
+	d.now = func() time.Time { return cycle }
+	if err := os.Chtimes(d.netbird.StatusFile, cycle, cycle); err != nil {
+		t.Fatal(err)
+	}
+	writePeerFixture(t, d.netbird.SnapshotFile, fmt.Sprintf(snapshot, cycle.Add(-time.Minute).Format(time.RFC3339)))
+	// An existing delay is still summarized without attempting another probe.
+	d.states["desktop"] = &probeState{status: statusUnreachable, nextAttempt: cycle.Add(40 * time.Minute)}
+
+	report := d.runCycle(t.Context())
+	wantCalls := []string{cfg.LocalAPIURL, peerURL("10.250.0.3")}
+	if !slices.Equal(probe.calls, wantCalls) {
+		t.Fatalf("probes = %v, want %v", probe.calls, wantCalls)
+	}
+	for i, name := range []string{"work-phone.peers.example.test", "living-room-tv.example.test"} {
+		if peer := networkPeer(t, report.Networks[i], name); peer.State != mobileDevice || peer.Contacted {
+			t.Errorf("mobile peer was not skipped: %+v", peer)
+		}
+	}
+	now := cycle.Add(12 * time.Second)
+	plain := report.render(now, false, false)
+	requireReportText(t, plain, "mac-mini: no proxy running (next check in 40m)",
+		"1 machine · 0 run the proxy", "dev-desktop", "✓ proxy", "1 of your devices · 1 runs the proxy")
+	if strings.Contains(plain, "work-phone") || strings.Contains(plain, "living-room-tv") || strings.Contains(plain, "100.64.0.3") {
+		t.Errorf("default report shows hidden rows:\n%s", plain)
+	}
+	all := report.render(now, false, true)
+	requireReportText(t, all, "work-phone", "living-room-tv", "100.64.0.3", "no proxy (retry 40m)")
+	if strings.Count(all, mobileDevice) != 2 || strings.Contains(all, "next check") {
+		t.Errorf("full report did not show per-device states:\n%s", all)
+	}
+	t.Logf("\n%s", plain)
+}
+
+func TestMobilePeerOS(t *testing.T) {
+	for _, name := range []string{"iOS", " iPadOS 18.3 ", "iPhone OS 18.3", "Android 15", "ANDROID TV", "tvOS 18", "Apple TV"} {
+		if !isMobilePeerOS(name) {
+			t.Errorf("OS %q was eligible for probing", name)
+		}
+	}
+	for _, name := range []string{"", "Linux", "macOS 15", "Windows 11", "Darwin"} {
+		if isMobilePeerOS(name) {
+			t.Errorf("OS %q was skipped", name)
+		}
 	}
 }

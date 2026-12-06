@@ -31,7 +31,7 @@ const (
 
 	probeTimeout = 2 * time.Second
 
-	// maxProbeBackoff caps the wait, which runs 1, 2, 4, 8 then 15 minutes.
+	// maxProbeBackoff caps the exponential wait for a failed peer probe.
 	maxProbeBackoff = 15 * time.Minute
 
 	// Traefik has to read the dynamic directory.
@@ -61,13 +61,14 @@ type probeFunc func(ctx context.Context, baseURL string) (traefikapi.Result, err
 // candidate is a machine about to be probed, or the reason it is not, keyed by
 // node key, which is unique per machine.
 type candidate struct {
-	id         string
-	network    string
-	name       string
-	address    string
-	skipReason string
-	skipState  string
-	fix        string
+	id              string
+	network         string
+	name            string
+	address         string
+	skipReason      string
+	skipState       string
+	fix             string
+	untrustedReason string
 }
 
 // probeState is what is known about a machine between cycles.
@@ -109,7 +110,9 @@ type PeerReport struct {
 	RetryAt time.Time `json:"retryAt,omitzero"`
 	Hosts   []string  `json:"hosts,omitempty"`
 	// RejectedRules holds rules refused for not being host-constrained.
-	RejectedRules []string `json:"rejectedRules,omitempty"`
+	RejectedRules   []string `json:"rejectedRules,omitempty"`
+	newerSnapshot   bool
+	untrustedReason string
 }
 
 // Collision names the machine serving a hostname and the one that also offered it.
@@ -274,7 +277,12 @@ func (d *discovery) discover(ctx context.Context) ([]candidate, *tailscale.Statu
 			id: peer.ID, network: tailscaleNetwork, name: peer.Name, address: peer.Address,
 			skipReason: peer.SkipReason,
 		}
-		if peer.SkipReason == tailscale.SkipOffline || peer.SkipReason == tailscale.SkipNoAddress {
+		if isMobilePeerOS(peer.OS) {
+			if peer.SkipReason == tailscale.SkipOtherUser {
+				c.untrustedReason = peer.SkipReason
+			}
+			c.skipReason, c.skipState = mobileDevice, mobileDevice
+		} else if peer.SkipReason == tailscale.SkipOffline || peer.SkipReason == tailscale.SkipNoAddress {
 			c.fix = "Check tailscale status on that device and run tailscale up if disconnected."
 		}
 		candidates = append(candidates, c)
@@ -397,12 +405,12 @@ func (d *discovery) recordFailure(c candidate, err error) string {
 
 // backoff doubles the interval per consecutive failure, up to a ceiling.
 func backoff(interval time.Duration, failures int) time.Duration {
-	delay := interval
+	delay := min(interval, maxProbeBackoff)
 	for range failures - 1 {
-		delay *= 2
-		if delay >= maxProbeBackoff {
+		if delay >= maxProbeBackoff/2 {
 			return maxProbeBackoff
 		}
+		delay *= 2
 	}
 	return delay
 }
@@ -675,11 +683,17 @@ func (d *discovery) writeReport(report *Report) error {
 	if err != nil {
 		return err
 	}
+	now := d.now()
 	for path, content := range map[string][]byte{
-		renderedStateFile(d.config.StateFile):                   []byte(contacted.Render()),
-		derivedStateFile(d.config.StateFile, "-all.txt"):        []byte(report.Render()),
-		derivedStateFile(d.config.StateFile, "-contacted.json"): shortJSON,
-		derivedStateFile(d.config.StateFile, "-brief"):          []byte(report.brief()),
+		renderedStateFile(d.config.StateFile):                            []byte(report.render(now, false, false)),
+		derivedStateFile(d.config.StateFile, "-all.txt"):                 []byte(report.render(now, false, true)),
+		derivedStateFile(d.config.StateFile, "-contacted.json"):          shortJSON,
+		derivedStateFile(d.config.StateFile, "-color.txt"):               []byte(report.render(now, true, false)),
+		derivedStateFile(d.config.StateFile, "-all-color.txt"):           []byte(report.render(now, true, true)),
+		derivedStateFile(d.config.StateFile, "-status"):                  []byte(report.status(false, false)),
+		derivedStateFile(d.config.StateFile, "-status-color"):            []byte(report.status(true, false)),
+		derivedStateFile(d.config.StateFile, "-status-historical"):       []byte(report.status(false, true)),
+		derivedStateFile(d.config.StateFile, "-status-historical-color"): []byte(report.status(true, true)),
 	} {
 		if err := d.stateOwner.Write(path, content, stateFilePermissions); err != nil {
 			return err
@@ -709,7 +723,7 @@ func (d *discovery) writeSummary(report *Report) error {
 	var machines strings.Builder
 	for _, network := range report.Networks {
 		for _, peer := range network.Peers {
-			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork {
+			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork || peer.State == netbird.Offline || peer.State == mobileDevice {
 				continue
 			}
 			considered++
@@ -779,6 +793,7 @@ func (d *discovery) reconcileConfigs(keep map[string]struct{}) error {
 // candidateReports describes machines not probed this cycle.
 // recordPeers pairs each outcome with the routes that are on disk.
 func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
+	snapshot := r.Networks[1]
 	machines := make(map[string]ownedRoutes, len(owned))
 	for _, machine := range owned {
 		machines[machine.id] = machine
@@ -793,6 +808,9 @@ func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 			Name: result.name, Address: result.address, Status: result.status,
 			State: result.state, Reason: result.reason, Fix: result.fix, Contacted: result.contacted,
 			RetryAt: result.retryAt, Hosts: machine.hosts, RejectedRules: result.rejected,
+			untrustedReason: result.untrustedReason,
+			newerSnapshot: snapshot.Enabled && !snapshot.SnapshotCreatedAt.IsZero() &&
+				result.status == statusOK && result.snapshotCreatedAt.After(snapshot.SnapshotCreatedAt),
 		}
 		switch {
 		case len(peer.Hosts) > 0:
@@ -813,7 +831,7 @@ func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 			network = &r.Networks[1]
 		}
 		network.Peers = append(network.Peers, peer)
-		if !peer.Contacted && peer.RetryAt.IsZero() && peer.State != netbird.NotOnNetwork {
+		if !peer.Contacted && peer.RetryAt.IsZero() && peer.State != netbird.NotOnNetwork && peer.State != netbird.Offline {
 			network.NotContacted++
 		}
 	}

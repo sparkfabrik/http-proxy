@@ -49,7 +49,7 @@ func (r *Report) snapshotWarnings(results []probeResult) {
 	for _, result := range results {
 		switch {
 		case result.skipState == overlapState:
-			// The range warning is also available without --all.
+			// Keep overlap details in the JSON report.
 			r.Warnings = append(r.Warnings, PeerWarning{Peer: result.name, Address: result.address, Message: overlapState + ". " + result.skipReason, Fix: result.fix})
 		case result.network == netbirdNetwork && (result.skipState == netbird.NotOnNetwork || result.skipState == netbird.SavedIPDiffers):
 			r.Warnings = append(r.Warnings, PeerWarning{Peer: result.name, Address: result.address, Message: result.skipState, Fix: snapshotFix})

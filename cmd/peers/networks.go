@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sparkfabrik/http-proxy/pkg/netbird"
@@ -17,6 +18,7 @@ const (
 	netbirdNetwork   = "netbird"
 	overlapState     = "skipped: overlapping range"
 	viaNetBird       = "via NetBird"
+	mobileDevice     = "phone or TV, not contacted"
 )
 
 var tailscaleRange = netip.MustParsePrefix("100.64.0.0/10")
@@ -35,6 +37,7 @@ type NetworkReport struct {
 	SnapshotAge       string       `json:"snapshotAge,omitempty"`
 	NotContacted      int          `json:"notContacted"`
 	Peers             []PeerReport `json:"peers"`
+	snapshotDevices   int
 }
 
 func (d *discovery) newReport() *Report {
@@ -107,7 +110,7 @@ func skipOverlappingCandidates(candidates []candidate, ts *tailscale.Status, tsE
 	nbUnknown := nbErr != nil && !errors.Is(nbErr, os.ErrNotExist) && (nb == nil || !nb.Disconnected())
 
 	for i, peer := range candidates {
-		if peer.skipState == netbird.NotOnNetwork {
+		if peer.skipState == netbird.NotOnNetwork || peer.skipState == netbird.Offline || peer.skipState == mobileDevice {
 			continue
 		}
 		addr, err := netip.ParseAddr(peer.address)
@@ -129,6 +132,9 @@ func skipOverlappingCandidates(candidates []candidate, ts *tailscale.Status, tsE
 		default:
 			continue
 		}
+		if peer.skipReason == tailscale.SkipOtherUser || peer.skipState == netbird.NotSaved || peer.skipState == statusSkipped {
+			c.untrustedReason = peer.skipReason
+		}
 		c.skipState = overlapState
 	}
 }
@@ -141,6 +147,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 	if snapshot != nil {
 		report.SnapshotCreatedAt = snapshot.CreatedAt
 		report.SnapshotOwner = snapshot.Owner
+		report.snapshotDevices = len(snapshot.Devices)
 		report.SnapshotAge = now.Sub(snapshot.CreatedAt).Round(time.Second).String()
 	}
 
@@ -160,10 +167,12 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 					network: netbirdNetwork, name: match.Name, address: match.Address,
 					skipReason: match.State, skipState: match.State,
 				}
-				switch match.State {
-				case netbird.SavedIPDiffers:
+				switch {
+				case isMobilePeerOS(match.OS):
+					c.skipReason, c.skipState = mobileDevice, mobileDevice
+				case match.State == netbird.SavedIPDiffers:
 					c.fix = "Run spark-http-proxy peers login netbird to update your device snapshot."
-				case netbird.NotOnNetwork:
+				case match.State == netbird.NotOnNetwork:
 					c.fix = "Check NetBird on the saved device or run spark-http-proxy peers login netbird to update your device snapshot."
 				}
 				candidates = append(candidates, c)
@@ -184,6 +193,23 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 		})
 	}
 	return candidates
+}
+
+// isMobilePeerOS matches OS names that may be followed by a version.
+func isMobilePeerOS(osName string) bool {
+	osName = strings.ToLower(strings.TrimSpace(osName))
+	family, _, _ := strings.Cut(osName, " ")
+	switch family {
+	case "ios", "ipados", "iphone", "ipad", "android", "tvos", "appletv",
+		"watchos", "visionos", "tizen", "roku", "fireos", "harmonyos", "webos":
+		return true
+	}
+	for _, name := range []string{"apple tv", "google tv", "fire os"} {
+		if osName == name || strings.HasPrefix(osName, name+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeInstallations keeps NetBird's route table when both addresses declare

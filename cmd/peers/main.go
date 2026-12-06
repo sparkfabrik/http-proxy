@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -23,7 +24,7 @@ func main() {
 	defer stop()
 
 	switch {
-	case len(os.Args) == 2 && os.Args[1] == "serve":
+	case len(os.Args) == 2 && os.Args[1] == "serve", startedByOldName(os.Args):
 		serve(ctx)
 	case len(os.Args) == 3 && os.Args[1] == "login" && os.Args[2] == "netbird":
 		cfg := config.LoadNetBird()
@@ -153,6 +154,7 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 	for {
 		var requested []string
 		if forced {
+			clear(d.states)
 			requested = d.refreshRequests()
 		}
 		report := d.runCycle(ctx)
@@ -163,9 +165,7 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 		}
 
 		// A cycle that read nothing locally probed nothing, so it is retried
-		// before the interval rather than after it. A forced cycle does not
-		// clear the backoff: the signal does not fix whatever is failing, and a
-		// cycle that succeeds clears it anyway.
+		// before the interval rather than after it.
 		var wait time.Duration
 		wait, retry = nextWait(report.LocalError != "", retry, d.config.RefreshInterval)
 
@@ -181,4 +181,10 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 			forced = false
 		}
 	}
+}
+
+// startedByOldName reports a start from a compose file written before the
+// binary was renamed, which runs it as tailscale-peers with no arguments.
+func startedByOldName(args []string) bool {
+	return len(args) == 1 && filepath.Base(args[0]) == "tailscale-peers"
 }

@@ -183,8 +183,11 @@ and names `upgrade` rather than reporting that nothing is served.
 # Configure system DNS (eliminates need for manual /etc/hosts editing)
 spark-http-proxy configure-dns
 
-# View status and dashboard
+# View service status and peer forwarding
 spark-http-proxy status
+
+# Include the Compose container table
+spark-http-proxy status --verbose
 
 # Start with monitoring (Prometheus + Grafana)
 spark-http-proxy start-with-metrics
@@ -916,6 +919,10 @@ flowchart LR
 
 One discovery cycle checks both networks. It contacts only devices that pass the network's trust check, and only adopts routing rules from proxies that declare themselves. It uses NetBird when it finds the same proxy installation over both VPNs. Only routes that a peer serves directly are eligible, which prevents forwarding loops.
 
+Discovery skips phones, tablets and TVs identified by their OS. Tailscale supplies OS in its status and NetBird records it at sign-in. Older NetBird snapshots still work. Sign in again to record device OS.
+
+When a probe fails, discovery doubles the delay between attempts up to 15 minutes, and checks a device again as soon as it comes back online. The normal discovery interval and status freshness limits stay independent. `peers refresh` clears peer delays and immediately checks every eligible device.
+
 ### What the proxy trusts
 
 - **Tailscale.** The current status must show an online device with the same Tailscale user ID as yours. The proxy uses the daemon socket when available and a host-written status file otherwise.
@@ -939,14 +946,15 @@ If the proxy is stopped, run `spark-http-proxy start` after enabling the network
 
 Enabling a network checks its client and status before saving the setting. The first NetBird enable prompts for browser sign-in if the snapshot is missing. Both networks can be enabled. For each network, an explicit environment variable overrides the saved choice for that invocation. The status shows which setting the running service used.
 
-| Command                                              | What it does                                                                                                                                       |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `peers` or `peers status`                            | Shows forwarding, exclusions, warnings and hostname collisions from the last cycle. When the proxy is stopped, the report is marked as historical. |
-| `peers status --all` or `peers status --json`        | Lists uncontacted peers or prints the report as JSON. Combine the flags for the full JSON report.                                                  |
-| `peers enable tailscale` or `peers enable netbird`   | Saves the choice and applies it if the proxy is running.                                                                                           |
-| `peers disable tailscale` or `peers disable netbird` | Saves the choice and stops forwarding over that VPN.                                                                                               |
-| `peers login netbird`                                | Replaces the snapshot after browser sign-in and local-device ownership verification.                                                               |
-| `peers refresh`                                      | Writes fresh host status, signals discovery, and waits for that cycle's report.                                                                    |
+| Command                                              | What it does                                                                                                                                                                                   |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `peers` or `peers status`                            | Shows forwarding, warnings and collisions. Groups devices without a running proxy by network and shows the earliest scheduled retry. Marks the report as historical when the proxy is stopped. |
+| `peers status --all`                                 | Shows individual devices, including skipped phones, tablets and TVs.                                                                                                                           |
+| `peers status --json`                                | Prints JSON. Combine with `--all` for the full JSON report.                                                                                                                                    |
+| `peers enable tailscale` or `peers enable netbird`   | Saves the choice and applies it if the proxy is running.                                                                                                                                       |
+| `peers disable tailscale` or `peers disable netbird` | Saves the choice and stops forwarding over that VPN.                                                                                                                                           |
+| `peers login netbird`                                | Replaces the snapshot after browser sign-in and local-device ownership verification.                                                                                                           |
+| `peers refresh`                                      | Writes fresh host status, resets peer back-off and waits for the requested discovery cycle.                                                                                                    |
 
 The old `start-with-tailscale`, `stop-tailscale`, `tailscale-peers`, and `tailscale-status` names remain available. On Linux, a systemd user timer writes host status every 30 seconds. On macOS, a launchd agent writes it every 30 seconds when NetBird is enabled. With Tailscale alone, the launchd interval defaults to five minutes. Both writers check installed clients so discovery can detect overlap. Disable both networks before uninstalling to remove the scheduler.
 
