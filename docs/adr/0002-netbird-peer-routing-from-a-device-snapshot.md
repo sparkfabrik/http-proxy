@@ -80,7 +80,10 @@ status lists it with the same name and address as a saved entry, and the status
 points at the same management server as the snapshot. No other peer is contacted. A
 status document or snapshot that is missing, unreadable, stale or for another server
 yields no candidate, and the routes NetBird produced are withdrawn rather than kept. An
-address that both networks list for different machines is not used. Probes and
+address that both networks list for different machines is not used, and when both
+networks are enabled and their address ranges overlap, NetBird peer routing does not
+start and the status report says why, because the operating system could carry a probe
+over the wrong network. Probes and
 forwarded requests go straight to the candidate's address, never through a redirect or
 a proxy. A
 candidate is then treated exactly as a Tailscale machine of the same user: it must
@@ -107,14 +110,18 @@ reading NetBird's daemon socket are outside this decision.
 
 ## Consequences
 
-Over NetBird, the proxy contacts only machines the management server says belong to
-the user, which keeps the guarantee peer routing gives on Tailscale. Network policies
+Over NetBird, the proxy contacts only machines that belonged to the user, according to
+the management server, when the snapshot was taken. That is close to the guarantee
+peer routing gives on Tailscale, which checks ownership on every cycle, but not the
+same. Network policies
 remain a second barrier but are no longer the only one, so the feature is safe on a
 network whose policies connect every device.
 
 No credential stays on the device. A leaked snapshot reveals the names and addresses
 of the user's own devices and nothing else, which matters most on administrators'
-devices.
+devices. The snapshot and the host-written status join the state directory as trust
+inputs: whoever can write that directory decides where traffic goes, as on Tailscale,
+so it stays private to the user.
 
 The snapshot is static. A newly enrolled device is not used until the user signs in
 again on each of their other devices, and a removed device stays in the snapshot until
