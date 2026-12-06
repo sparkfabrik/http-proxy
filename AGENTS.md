@@ -406,7 +406,7 @@ the issue, the pull request or a how-to.
 
 - [1. Record architecture decisions](docs/adr/0001-record-architecture-decisions.md): new decisions are ADRs in `docs/adr/`; OpenSpec stays as history.
 - [2. NetBird peer routing from a snapshot of the user's own devices](docs/adr/0002-netbird-peer-routing-from-a-device-snapshot.md): only peers matching a signed-in snapshot of the user's devices are contacted over NetBird; one discovery covers both networks.
-- [3. One peers command group for peer routing](docs/adr/0003-peers-command-group.md): `peers enable|disable|login|refresh|status`, with the network as a required argument.
+- [3. One peers command group for peer routing](docs/adr/0003-peers-command-group.md): `peers enable|disable <network>`, `peers login netbird`, `peers refresh` and `peers status`.
 
 `openspec/` holds the specifications and archived changes written before ADR 1. It is
 history and is not used for new decisions.

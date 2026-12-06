@@ -43,7 +43,8 @@ The reasoning behind each decision lives in one short file that stays true after
 work ships. Tasks and procedures move to issues, pull requests and how-to documents.
 
 Behaviour that OpenSpec captured as scenarios is no longer written down in that form
-for new work; the integration and unit tests carry it instead.
+for new work. The integration and unit tests carry it instead, and the guarantees a
+user relies on are stated in the README and in the ADR that decided them.
 
 See Michael Nygard's article, linked above. For a lightweight ADR toolset, see Nat
 Pryce's [adr-tools](https://github.com/npryce/adr-tools).

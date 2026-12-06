@@ -42,11 +42,15 @@ user needs to learn which one it is and what to run.
 We will manage peer routing through one command group, `peers`, with these verbs:
 
 - `enable` and `disable` take the network as a required argument, `tailscale` or
-  `netbird`. They save the choice and apply it to the running proxy at once. `start`
-  and `restart` bring up whichever networks are enabled.
+  `netbird`. They save the choice and apply it to the running proxy at once; when the
+  proxy is stopped they only save it. `start` and `restart` bring up whichever networks
+  are enabled. A network's environment variable, when set, overrides the saved choice
+  for that run, and the status report shows which of the two is in effect.
 - `login` takes the snapshot of the user's devices and accepts only `netbird`.
   `enable netbird` runs it when no snapshot exists, so the first setup is one command.
-- `refresh` runs a discovery cycle now.
+- `refresh` takes no network. It renews the host-written status of every enabled
+  network, runs one discovery cycle over all of them, and returns when that cycle's
+  report is written.
 - `status`, also shown by `peers` alone, reports every network from the service's own
   record of its last cycle.
 
@@ -62,14 +66,16 @@ data is available in a machine-readable form, and the top-level `status` command
 summarises peer routing in one line.
 
 `enable` checks that the network's client is installed, running and connected, and
-that its peer list is readable, before it saves anything. A network that breaks after
+that its peer list is readable, before it saves anything; if a check or the sign-in
+fails, nothing is saved. A network that breaks after
 it was enabled stays enabled, forwards nothing, and reports why; it never falls back to
 a weaker check, and the other network keeps working. `start` does not fail because of
 a broken network.
 
 Writing the status document is an internal step run by the host's scheduler and is not
 part of the user-facing commands. The monitoring commands are not part of this
-decision. The existing Tailscale commands become aliases of the new ones.
+decision. The existing Tailscale commands keep their current behaviour, rebuilt on top
+of the new ones.
 
 ## Consequences
 
@@ -77,16 +83,16 @@ Users learn one pattern for both networks, and a future network adds an argument
 rather than a set of commands. One report answers what the proxy forwards and why a
 machine contributes nothing.
 
-Enabling a network becomes a saved setting rather than a side effect of how the proxy
-was last started, so `start` behaves the same every time.
+Starting with peer routing already saved the choice; enabling and starting are now
+separate verbs, so turning a network on no longer means restarting the whole proxy
+with a different command.
 
 The command line is no longer uniform: monitoring keeps its `start-with-` and `stop-`
-commands while peer routing uses verbs, until the monitoring commands are revisited
-in a decision of their own.
+commands while peer routing uses verbs.
 
-The aliases keep existing scripts and habits working, but documentation, shell
-completion and the agent skill that describes the proxy all have to move to the new
-commands, and the aliases will need a decision on when they go.
+The old commands keep existing scripts, schedules and habits working, but
+documentation, shell completion and the agent skill that describes the proxy all have
+to move to the new commands, and the old ones will need a decision on when they go.
 
 Because every problem carries its fix, each new failure mode the networks expose needs
 a message and a fix command written for it, and the integration tests have to cover the

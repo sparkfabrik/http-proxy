@@ -67,23 +67,35 @@ To take the snapshot, the user signs in once on each device through the NetBird
 management server's own login, an OAuth device authorization flow in the browser. The
 proxy asks the management API who the user is and which peers that user owns, saves
 the name and address of each owned peer together with the management server's
-address, and discards the token. It requests no refresh token, so nothing that can
-call the API remains on the device. The snapshot changes only when the user signs in
-again.
+address, and discards the token. It requests no refresh token, discards every token the
+server returns, and never writes one to disk or to a log, so nothing that can call the
+API remains on the device. The sign-in happens only over HTTPS, and the token is sent
+only to the management server it was issued for. A snapshot is accepted only when the
+device taking it is itself among the signed-in user's peers, which ties the snapshot to
+the owner of the local NetBird connection. The snapshot changes only when the user signs
+in again.
 
 On every discovery cycle, a NetBird peer is a candidate only when the local NetBird
 status lists it with the same name and address as a saved entry, and the status
 points at the same management server as the snapshot. No other peer is contacted. A
+status document or snapshot that is missing, unreadable, stale or for another server
+yields no candidate, and the routes NetBird produced are withdrawn rather than kept. An
+address that both networks list for different machines is not used. Probes and
+forwarded requests go straight to the candidate's address, never through a redirect or
+a proxy. A
 candidate is then treated exactly as a Tailscale machine of the same user: it must
 declare itself as this proxy, its rules must be bounded by a hostname, a local
 container still wins, one hostname has one owner, and a forwarded hostname is never
-offered onward.
+offered onward. Forwarded routes keep the marker that older versions of the proxy
+already skip, so a route forwarded over NetBird is never taken up by an older machine.
 
 The proxy reads the NetBird status from a document the host writes with NetBird's own
 client, as it already does for Tailscale where no daemon socket is available. It does
 not speak NetBird's daemon protocol. The address of the management server comes from
-that status, and the login endpoints are derived from it for NetBird's embedded
-identity provider, with settings to override them for other providers.
+that status, and the login endpoints are derived from it. Management servers whose
+login does not offer the OAuth device flow, or whose API does not accept the tokens it
+issues, are not supported, and the proxy says so instead of falling back to a weaker
+check.
 
 One discovery cycle covers every enabled network, so ownership of each hostname is
 resolved once across both. The proxy's declaration carries an identifier of its
@@ -107,16 +119,23 @@ devices.
 The snapshot is static. A newly enrolled device is not used until the user signs in
 again on each of their other devices, and a removed device stays in the snapshot until
 then, although it is contacted only at its exact saved name and address. The status
-report has to make a missing, changed or outdated entry visible, because it is the
-only signal the user gets.
+report has to make a missing, changed or outdated entry visible, and show the
+snapshot's age, because it is the only signal the user gets.
+
+NetBird can give a deleted device's name and address to a device enrolled later,
+possibly by another user. A snapshot taken before the deletion would match that device
+if both coincide. We accept this risk: name and address must both match, the network's
+policies must also connect the two devices, and signing in again after removing a
+device clears the entry.
 
 Each device needs one sign-in in a browser before NetBird peer routing does anything.
-NetBird servers that use an external identity provider need the login endpoints set
-by hand, and only the embedded provider is covered by tests.
+NetBird servers whose identity provider does not offer the device flow cannot use the
+feature.
 
-A user whose NetBird connection was started by root sees no peer list. Peer routing
-over NetBird depends on the user owning the connection profile, so the proxy has to
-detect that case and say how to claim the profile.
+A user whose NetBird connection was started by root, or another user, gets a status
+without peer details. Peer routing over NetBird depends on reading that detail, so the
+proxy has to tell a hidden peer list apart from an empty one, and explain how to make
+the user the owner of the connection where NetBird allows it.
 
 Machines on older versions of the proxy are still discovered, but without the
 installation identifier they cannot be recognised as the same machine across
