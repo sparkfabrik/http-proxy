@@ -82,10 +82,12 @@ func ParseStatus(r io.Reader) (*Status, error) {
 	if status.StatusUnavailable {
 		return nil, errors.New("Tailscale client is installed but status is unavailable")
 	}
+	// A logged-out or stopped daemon still reports its own node, so the
+	// backend state decides before the self node does.
+	if status.Disconnected() {
+		return nil, fmt.Errorf("%w (backend state %q)", ErrDisconnected, status.BackendState)
+	}
 	if status.Self == nil {
-		if status.Disconnected() {
-			return nil, fmt.Errorf("%w (backend state %q)", ErrDisconnected, status.BackendState)
-		}
 		return nil, fmt.Errorf("tailnet status carries no self node")
 	}
 	return &status, nil

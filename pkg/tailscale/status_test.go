@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -152,5 +153,12 @@ func TestFirstIPv4(t *testing.T) {
 				t.Errorf("firstIPv4(%v) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestALoggedOutDaemonIsNotAnEmptyTailnet(t *testing.T) {
+	doc := `{"BackendState": "NeedsLogin", "Self": {"HostName": "me", "Online": false, "UserID": 1, "TailscaleIPs": []}, "Peer": {}}`
+	if _, err := ParseStatus(strings.NewReader(doc)); !errors.Is(err, ErrDisconnected) {
+		t.Errorf("ParseStatus of a logged-out daemon = %v, want ErrDisconnected", err)
 	}
 }
