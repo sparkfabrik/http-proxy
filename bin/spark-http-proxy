@@ -1127,7 +1127,7 @@ prepare_peer_routing() {
 
 peers_login() {
   write_netbird_status || return 1
-  dc_tailscale run --rm -it --no-deps --user "$(id -u):$(id -g)" \
+  dc_tailscale --progress quiet run --rm -it --no-deps --user "$(id -u):$(id -g)" \
     tailscale_peers /usr/local/bin/peers login netbird
 }
 
@@ -1141,16 +1141,16 @@ apply_peer_choice() {
     return 0
   fi
   if peers_enabled; then
-    dc_tailscale up -d --no-deps tailscale_peers
+    dc_tailscale --progress quiet up -d --no-deps tailscale_peers
   else
-    dc_tailscale stop tailscale_peers || stop_status=$?
+    dc_tailscale --progress quiet stop tailscale_peers || stop_status=$?
     dc_cmd exec -T traefik sh -c 'rm -f -- /traefik/dynamic/tailscale-peer-*.yaml' || return 1
     return "${stop_status}"
   fi
 }
 
 check_peer_status() {
-  dc_tailscale run --rm -T --no-deps --user "$(id -u):$(id -g)" \
+  dc_tailscale --progress quiet run --rm -T --no-deps --user "$(id -u):$(id -g)" \
     tailscale_peers /usr/local/bin/peers check-status "$1"
 }
 
@@ -1175,21 +1175,44 @@ peers_enable() {
   if [[ "${network}" == "netbird" && ! -f "${NETBIRD_SNAPSHOT_FILE}" ]]; then
     peers_login || return 1
   fi
+  local was_enabled=false
+  stack_recorded "${network}" && was_enabled=true
   record_stack "${network}" || return 1
   apply_peer_choice || return 1
-  log_success "Peer routing over ${network} enabled"
+  if [[ "${was_enabled}" == "true" ]]; then
+    log_success "Peer routing over $(network_label "${network}") is already enabled"
+  else
+    log_success "Peer routing over $(network_label "${network}") enabled"
+  fi
   if ! is_running http-proxy; then
     log_info "The proxy is stopped; start it with: ${0} start"
   fi
-  show_peer_choices
+  warn_peer_override "${network}"
 }
 
 peers_disable() {
   local network="$1"
   record_stack "${network}" false || return 1
   apply_peer_choice || return 1
-  log_success "Peer routing over ${network} disabled"
-  show_peer_choices
+  log_success "Peer routing over $(network_label "${network}") disabled"
+  warn_peer_override "${network}"
+}
+
+network_label() {
+  case "$1" in
+    tailscale) echo "Tailscale" ;;
+    netbird) echo "NetBird" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# The saved choice does not apply while an environment variable overrides it.
+warn_peer_override() {
+  local variable="HTTP_PROXY_TAILSCALE_ENABLED"
+  [[ "$1" == "netbird" ]] && variable="HTTP_PROXY_NETBIRD_ENABLED"
+  if [[ -n "${!variable:-}" ]]; then
+    log_warning "${variable}=${!variable} overrides the saved choice in this shell"
+  fi
 }
 
 # Wait for the acknowledgement written after the signalled cycle's report.
@@ -1224,7 +1247,8 @@ peers_refresh() {
     return 1
   fi
   peers_write_status
-  wait_for_peer_refresh
+  wait_for_peer_refresh || return 1
+  peers_status
 }
 
 # Preserve the legacy command's strict Tailscale file refresh.
@@ -1317,6 +1341,11 @@ peers_command() {
   case "${action}" in
     enable|disable)
       if [[ "$#" -ne 2 || ( "${network}" != "tailscale" && "${network}" != "netbird" ) ]]; then
+        if [[ -z "${network}" ]]; then
+          log_error "peers ${action} needs a network: tailscale or netbird"
+        else
+          log_error "Unknown network '${network}': use tailscale or netbird"
+        fi
         peers_usage >&2
         return 1
       fi
@@ -1328,6 +1357,11 @@ peers_command() {
       ;;
     login)
       if [[ "$#" -ne 2 || "${network}" != "netbird" ]]; then
+        if [[ "${network}" == "tailscale" ]]; then
+          log_error "Tailscale needs no login: it reports who owns each machine"
+        else
+          log_error "peers login takes one network: netbird"
+        fi
         peers_usage >&2
         return 1
       fi

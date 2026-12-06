@@ -93,7 +93,8 @@ func (l *login) run(ctx context.Context, opts Options, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "✓ %s: %d other devices saved\n", snapshot.Owner, len(other))
 	for _, device := range other {
-		fmt.Fprintf(out, "  %s (%s)\n", device.Name, device.IP)
+		name, _, _ := strings.Cut(device.Name, ".")
+		fmt.Fprintf(out, "  %s (%s)\n", name, device.IP)
 	}
 	return nil
 }
