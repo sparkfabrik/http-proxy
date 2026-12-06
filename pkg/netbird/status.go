@@ -81,8 +81,11 @@ func ReadStatus(path string, now time.Time, maxAge time.Duration) (*Status, erro
 		return &status, errors.New("NetBird status has no valid IPv4 interface range")
 	}
 	status.Range = prefix.Masked()
-	if !validManagementURL(status.Management.URL) || status.Peers.Total == nil || *status.Peers.Total != len(status.Peers.Details) {
-		return &status, errors.New("NetBird status has an invalid management URL or incomplete peer list")
+	if !validManagementURL(status.Management.URL) {
+		return &status, errors.New("NetBird management URL must be an absolute HTTPS URL")
+	}
+	if status.Peers.Total == nil || *status.Peers.Total != len(status.Peers.Details) {
+		return &status, errors.New("NetBird status has an incomplete peer list")
 	}
 	names := make(map[string]bool)
 	addresses := make(map[netip.Addr]bool)
@@ -124,20 +127,35 @@ func ReadSnapshot(path string) (*Snapshot, error) {
 	if err := decodeFile(file, &snapshot); err != nil {
 		return nil, fmt.Errorf("decode NetBird device snapshot: %w", err)
 	}
+	if err := snapshot.validate(); err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
+func (snapshot *Snapshot) validate() error {
 	if strings.TrimSpace(snapshot.Owner) == "" || strings.TrimSpace(snapshot.UserID) == "" ||
 		!validManagementURL(snapshot.ManagementURL) || snapshot.CreatedAt.IsZero() || snapshot.Devices == nil {
-		return nil, errors.New("NetBird device snapshot is missing required fields")
+		return errors.New("NetBird device snapshot is missing required fields")
 	}
 	seen := make(map[string]bool)
 	for _, device := range snapshot.Devices {
 		name := dnsName(device.Name)
 		if _, ok := ipv4(device.IP); !ok || name == "" || seen[name] {
-			return nil, errors.New("NetBird device snapshot has an invalid or duplicate device")
+			return errors.New("NetBird device snapshot has an invalid or duplicate device")
 		}
 		seen[name] = true
 	}
 
-	return &snapshot, nil
+	return nil
+}
+
+// StatusFix gives the operator the same recovery command during discovery and login.
+func StatusFix(err error) string {
+	if errors.Is(err, ErrHidden) {
+		return "Run sudo netbird profile claim default, then spark-http-proxy peers refresh."
+	}
+	return "Run netbird status. If disconnected, run netbird up, then spark-http-proxy peers refresh."
 }
 
 func decodeFile(file *os.File, out any) error {

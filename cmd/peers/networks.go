@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"time"
 
@@ -107,10 +106,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 
 	if statusErr != nil {
 		report.SourceError = statusErr.Error()
-		report.Fix = "Run netbird status. If disconnected, run netbird up, then spark-http-proxy peers refresh."
-		if errors.Is(statusErr, netbird.ErrHidden) {
-			report.Fix = "Run sudo netbird profile claim default, then spark-http-proxy peers refresh."
-		}
+		report.Fix = netbird.StatusFix(statusErr)
 		return nil
 	}
 	if snapshotErr == nil {

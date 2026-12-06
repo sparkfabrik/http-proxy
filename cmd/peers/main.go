@@ -13,14 +13,34 @@ import (
 
 	"github.com/sparkfabrik/http-proxy/pkg/config"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
+	"github.com/sparkfabrik/http-proxy/pkg/netbirdlogin"
 	"github.com/sparkfabrik/http-proxy/pkg/tailscale"
 )
 
 func main() {
-	if len(os.Args) != 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "Usage: peers serve")
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	defer stop()
+
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == "serve":
+		serve(ctx)
+	case len(os.Args) == 3 && os.Args[1] == "login" && os.Args[2] == "netbird":
+		cfg := config.LoadNetBird()
+		err := netbirdlogin.Run(ctx, netbirdlogin.Options{
+			StatusFile: cfg.StatusFile, StatusMaxAge: cfg.StatusMaxAge, SnapshotFile: cfg.SnapshotFile,
+			Issuer: os.Getenv("HTTP_PROXY_NETBIRD_ISSUER"), ClientID: os.Getenv("HTTP_PROXY_NETBIRD_CLIENT_ID"),
+		}, os.Stdout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "Usage: peers serve | peers login netbird")
 		os.Exit(2)
 	}
+}
+
+func serve(ctx context.Context) {
 	cfg := config.LoadTailscale()
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "Invalid configuration: %v\n", err)
@@ -28,9 +48,6 @@ func main() {
 	}
 
 	log := logger.NewWithEnv("peers")
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
-	defer stop()
 
 	source, err := newSource(cfg)
 	if err != nil {
