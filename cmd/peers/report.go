@@ -3,9 +3,12 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/sparkfabrik/http-proxy/pkg/traefikapi"
 )
 
 // Render turns a cycle into the table the command line shows.
@@ -30,10 +33,19 @@ func (r *Report) Render() string {
 	for _, network := range networks {
 		fmt.Fprintf(&b, "\n%s\n", network.Name)
 		if !network.Enabled {
-			b.WriteString("Disabled\n")
+			b.WriteString("Disabled")
+		} else {
+			b.WriteString("Enabled")
+		}
+		if network.EnabledFrom != "" {
+			fmt.Fprintf(&b, " (from %s)", network.EnabledFrom)
+		}
+		fmt.Fprintf(&b, ". Trust: %s", network.Trust)
+		if !network.Enabled {
+			b.WriteString("\n")
 			continue
 		}
-		fmt.Fprintf(&b, "Enabled. Trust: %s. Source: %s", network.Trust, network.Source)
+		fmt.Fprintf(&b, ". Source: %s", network.Source)
 		if !network.SourceUpdatedAt.IsZero() {
 			label := "status"
 			if network.Name == tailscaleNetwork {
@@ -48,7 +60,7 @@ func (r *Report) Render() string {
 		if network.SourceError != "" {
 			fmt.Fprintf(&b, "Source failure (%s). Retried every %s.\n", network.SourceError, r.RefreshInterval)
 			fmt.Fprintf(&b, "%s\n", network.Fix)
-		} else if len(network.Peers) == 0 {
+		} else if len(network.Peers) == 0 && network.NotContacted == 0 {
 			b.WriteString("No other devices found.\n")
 		}
 		b.WriteString(renderTable(network.Peers, r.UpdatedAt))
@@ -63,6 +75,17 @@ func (r *Report) Render() string {
 		}
 	}
 
+	if len(r.Warnings) > 0 {
+		b.WriteString("\nPeer routing warnings:\n")
+		for _, warning := range r.Warnings {
+			b.WriteString("  ")
+			if warning.Peer != "" {
+				fmt.Fprintf(&b, "%s (%s): ", warning.Peer, warning.Address)
+			}
+			fmt.Fprintf(&b, "%s. %s\n", strings.TrimSuffix(warning.Message, "."), warning.Fix)
+		}
+	}
+
 	if len(r.Collisions) > 0 {
 		b.WriteString("\nHostnames claimed more than once:\n")
 		for _, collision := range r.Collisions {
@@ -73,6 +96,11 @@ func (r *Report) Render() string {
 			}
 			fmt.Fprintf(&b, "  %s is served by %s, and also offered by %s\n", collision.Host, winner, other)
 		}
+	}
+
+	if r.certificateHostname != "" {
+		b.WriteString("\n")
+		writeCertificateHint(&b, r.certificateHostname)
 	}
 
 	return b.String()
@@ -294,4 +322,91 @@ func (r *Report) retryHint() string {
 // renderedStateFile is the state file's rendered twin, written beside it.
 func renderedStateFile(stateFile string) string {
 	return strings.TrimSuffix(stateFile, filepath.Ext(stateFile)) + ".txt"
+}
+
+func derivedStateFile(stateFile, suffix string) string {
+	return strings.TrimSuffix(stateFile, filepath.Ext(stateFile)) + suffix
+}
+
+func (r Report) contactedOnly() Report {
+	r.Networks = slices.Clone(r.Networks)
+	for i, network := range r.Networks {
+		peers := make([]PeerReport, 0, len(network.Peers))
+		for _, peer := range network.Peers {
+			if peer.Contacted || len(peer.Hosts) != 0 {
+				peers = append(peers, peer)
+			}
+		}
+		r.Networks[i].Peers = peers
+	}
+	if len(r.Networks) > 0 {
+		r.Peers = r.Networks[0].Peers
+	}
+	return r
+}
+
+func (r *Report) brief() string {
+	var forwarding, hosts int
+	var details []string
+	var machines strings.Builder
+	for _, network := range r.Networks {
+		if network.SourceError != "" {
+			details = append(details, network.Name+" status unavailable")
+		}
+		for _, peer := range network.Peers {
+			if len(peer.Hosts) > 0 {
+				forwarding++
+				hosts += len(peer.Hosts)
+				fmt.Fprintf(&machines, "  %s  %s\n", peer.Name, strings.Join(peer.Hosts, ", "))
+			}
+		}
+	}
+	if r.LocalError != "" {
+		details = append(details, "local routing table unavailable")
+	}
+	var outdated, overlap int
+	for _, warning := range r.Warnings {
+		if warning.Fix == snapshotFix {
+			outdated++
+		} else {
+			overlap++
+		}
+	}
+	if outdated > 0 {
+		details = append(details, "NetBird snapshot may be outdated ("+plural(outdated, "warning")+")")
+	}
+	if overlap > 0 {
+		details = append(details, plural(overlap, "address")+" skipped in overlapping VPN ranges")
+	}
+	line := "Peer routing: nothing forwarded"
+	if forwarding > 0 {
+		line = fmt.Sprintf("Peer routing: %s forwarding %s", plural(forwarding, "machine"), plural(hosts, "hostname"))
+	}
+	if len(details) != 0 {
+		line += ". " + strings.Join(details, ", ") + ". Run spark-http-proxy peers status for details"
+	}
+	var b strings.Builder
+	b.WriteString(line + ".\n")
+	b.WriteString(machines.String())
+	if r.certificateHostname != "" {
+		writeCertificateHint(&b, r.certificateHostname)
+	}
+	return b.String()
+}
+
+var certificateHostnamePattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+
+func firstCertificateHostname(routes []traefikapi.Route) string {
+	for _, route := range routes {
+		for _, host := range route.Hosts {
+			if !host.IsRegexp && len(host.Value) <= 253 && certificateHostnamePattern.MatchString(host.Value) {
+				return host.Value
+			}
+		}
+	}
+	return ""
+}
+
+func writeCertificateHint(b *strings.Builder, hostname string) {
+	fmt.Fprintf(b, "  Over HTTPS each needs a certificate here, for example:\n    spark-http-proxy certs generate '%s'\n", hostname)
 }

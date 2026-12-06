@@ -1135,7 +1135,7 @@ STUB
             LAUNCHCTL_STUB_LOADED="${1}" \
             LAUNCHCTL_STUB_BOOTOUT_UNLOADS="${2:-yes}" \
             DEFS="${defs}" \
-            bash -c '. "${DEFS}"; remove_status_agent' 2>&1
+            bash -c '. "${DEFS}"; remove_launchd_status_agent' 2>&1
     }
 
     run_agent_install yes >/dev/null 2>&1
@@ -2561,211 +2561,74 @@ test_suggested_commands_are_pasteable() {
     [ "${passed}" -eq "${total}" ]
 }
 
-test_status_summary() {
-    local passed=0 total=0
-    local home state defs
-    home="$(mktemp -d)"
-    state="${home}/.local/spark/http-proxy/state"
-    mkdir -p "${state}"
-
-    defs="bin/.status-summary-defs"
+test_status_summary() (
+    local home defs work
+    work="$(mktemp -d)"
+    trap 'rm -rf "${work}"' EXIT
+    home="${work}/home"
+    defs="${work}/definitions"
+    mkdir -p "${home}"
+    ln -s "$(pwd)/bin/lib" "${work}/lib"
     sed '/^case "$1" in/,$d' bin/spark-http-proxy >"${defs}"
-
-    run_status() {
-        HOME="${home}" DEFS="${defs}" bash -c '
-            . "${DEFS}"
-            TAILSCALE_ENABLED=true
-            show_tailscale_summary' 2>/dev/null
-    }
-
-    # Forwarding: the machines and what they serve.
-    printf 'ok\n9 4\npaolo-cto-arch-p620\tnest.spark.loc,react.spark.loc\n' >"${state}/tailscale-peers-summary"
-    : >"${state}/tailscale-peers.txt"
-    local out
-    out="$(run_status)"
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "paolo-cto-arch-p620" && echo "${out}" | grep -q "nest.spark.loc"; then
-        success "status names the forwarding machine and its hostnames"
-        passed=$((passed + 1))
-    else
-        error "status did not name the forwarding machine: $(echo "${out}" | tr '\n' ' ')"
+    export HOME="${home}" HTTP_PROXY_NETBIRD_ENABLED=true
+    export HTTP_PROXY_TAILSCALE_SOCKET="${work}/absent.sock"
+    # shellcheck source=/dev/null
+    . "${defs}"
+    if [[ "$(show_peers_summary)" != *"last report"* ]]; then
+        error "missing report did not explain where to check peer status"
+        return 1
+    fi
+    ensure_state_dir
+    is_running() { return 0; }
+    cat >"${PEERS_BRIEF_FILE}" <<'REPORT'
+Peer routing: 1 machine forwarding 2 hostnames.
+  desktop  app.loc, api.loc
+  Over HTTPS each needs a certificate here, for example:
+    spark-http-proxy certs generate 'app.loc'
+REPORT
+    cp "${PEERS_BRIEF_FILE}" "${TAILSCALE_RENDERED_FILE}"
+    local summary detail command
+    summary="$(show_peers_summary)"
+    detail="$(peers_status)"
+    if [[ "${summary}" != "$(cat "${PEERS_BRIEF_FILE}")" ||
+        "${summary}" != *"desktop  app.loc, api.loc"* || "${detail}" != *"desktop  app.loc, api.loc"* ]]; then
+        error "status did not print the service-rendered forwarding machines and hostnames"
+        return 1
+    fi
+    command="$(printf '%s\n' "${summary}" | sed -n 's/^ *\(spark-http-proxy certs generate .*\)$/\1/p')"
+    if [[ "${command}" != "spark-http-proxy certs generate 'app.loc'" || "${detail}" != *"${command}"* ]]; then
+        error "a status view is missing the certificate command for a forwarded hostname"
+        return 1
+    fi
+    if ! bash -c 'spark-http-proxy() { [[ "$#" -eq 3 && "$*" == "certs generate app.loc" ]]; }; '"${command}"; then
+        error "the certificate example is not pasteable"
+        return 1
     fi
 
-    # The advice sits beside the hostnames it applies to, and has to survive
-    # being copied: a placeholder pastes as arguments or as a redirection.
-    total=$((total + 1))
-    if echo "${out}" | grep -q "certs generate 'nest.spark.loc'"; then
-        success "status shows a certificate command for a hostname it just listed"
-        passed=$((passed + 1))
-    else
-        error "status gave no usable certificate command: $(echo "${out}" | tr '\n' ' ')"
+    printf '%s\n' 'Peer routing: nothing forwarded.' >"${PEERS_BRIEF_FILE}"
+    if [[ "$(show_peers_summary)" != "Peer routing: nothing forwarded." ]]; then
+        error "status did not report that nothing was forwarded"
+        return 1
     fi
-
-    # Nothing forwarded, which is the usual state with one proxy on a tailnet.
-    # Nine machines were in the report and only four were probed; the other
-    # five were asleep and were never asked.
-    printf 'ok\n9 4\n' >"${state}/tailscale-peers-summary"
-    out="$(run_status)"
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "9"; then
-        success "status says how many machines were seen when nothing is forwarded"
-        passed=$((passed + 1))
-    else
-        error "status gave no evidence discovery ran: $(echo "${out}" | tr '\n' ' ')"
+    local help compatibility completion alias
+    help="$(show_usage)"
+    compatibility="$(sed -n '/^Compatibility:$/,/^$/p' <<<"${help}")"
+    completion="$(generate_completion)"
+    for alias in start-with-tailscale stop-tailscale tailscale-peers tailscale-status; do
+        if ! grep -Eq "^  ${alias} +Old name for .*peers" <<<"${compatibility}" ||
+            [[ "${completion}" != *"${alias}"* ]]; then
+            error "help or completion lost the compatibility command ${alias}"
+            return 1
+        fi
+    done
+    if ! grep -Eq '^  peers status .*  +Show discovery results' <<<"${help}" ||
+        ! grep -Eq '^  peers login .*  +Sign in' <<<"$(peers_usage)"; then
+        error "peer commands lack descriptions in help"
+        return 1
     fi
+    success "status prints forwarding machines, a pasteable certificate command, and the empty state"
 
-    # A machine that was never probed cannot be said to be running anything.
-    total=$((total + 1))
-    if echo "${out}" | grep -q "4 probed"; then
-        success "status distinguishes the machines it probed from those it did not"
-        passed=$((passed + 1))
-    else
-        error "status claimed something about every machine seen: $(echo "${out}" | tr '\n' ' ')"
-    fi
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "✅"; then
-        success "nothing forwarded is reported as working"
-        passed=$((passed + 1))
-    else
-        error "nothing forwarded was not reported as working: $(echo "${out}" | tr '\n' ' ')"
-    fi
-
-    # On a tailnet with one proxy this is the permanent state, so certificate
-    # advice here would print on every status forever.
-    total=$((total + 1))
-    if echo "${out}" | grep -q "certs generate"; then
-        error "status advised on certificates with nothing forwarded: $(echo "${out}" | tr '\n' ' ')"
-    else
-        success "nothing forwarded means no certificate advice"
-        passed=$((passed + 1))
-    fi
-
-    # A cycle that could not run is not a working state.
-    printf 'aborted\n9 4\npaolo-cto-arch-p620\tnest.spark.loc,react.spark.loc\n' >"${state}/tailscale-peers-summary"
-    out="$(run_status)"
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "✅"; then
-        error "an aborted cycle was reported with a success tick: $(echo "${out}" | tr '\n' ' ')"
-    else
-        success "an aborted cycle is not reported as working"
-        passed=$((passed + 1))
-    fi
-
-    # And it goes to stdout, since status produces one report.
-    # The message itself, not merely the lines under it, which always go to
-    # stdout and would make an emptiness check pass either way.
-    total=$((total + 1))
-    if HOME="${home}" DEFS="${defs}" bash -c '. "${DEFS}"; TAILSCALE_ENABLED=true; show_tailscale_summary' 2>/dev/null |
-        grep -q "could not read the local routing table"; then
-        success "the aborted message itself goes to stdout"
-        passed=$((passed + 1))
-    else
-        error "the aborted message went to stderr, so it splits from the rest of status"
-    fi
-
-    # The longest name on a real tailnet is longer than any width guessed in
-    # advance, and the columns have to line up when the feature is working.
-    printf 'ok\n2 2\nMac-Sparkfabrik-PaoloMainardi\tmacos.spark.loc\nshort\tapp.spark.loc\n' >"${state}/tailscale-peers-summary"
-    out="$(run_status)"
-
-    total=$((total + 1))
-    local col_long col_short
-    # Only the table rows: the example command names a hostname too.
-    col_long="$(echo "${out}" | grep -v "certs generate" | grep "macos.spark.loc" | grep -bo "macos.spark.loc" | cut -d: -f1)"
-    col_short="$(echo "${out}" | grep -v "certs generate" | grep "app.spark.loc" | grep -bo "app.spark.loc" | cut -d: -f1)"
-    if [ -n "${col_long}" ] && [ "${col_long}" = "${col_short}" ]; then
-        success "the hostname column lines up whatever the machine names are"
-        passed=$((passed + 1))
-    else
-        error "the columns did not line up: hostnames start at ${col_long} and ${col_short}"
-    fi
-
-    # A summary in a shape this CLI does not know is not a summary. `read` is
-    # happy to leave a variable empty, so an unrecognised line would otherwise
-    # print counts silently shifted out of their columns.
-    printf 'ok\n9 1 2\npaolo-cto-arch-p620\tnest.spark.loc\n' >"${state}/tailscale-peers-summary"
-    out="$(run_status)"
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "no usable discovery record"; then
-        success "a summary in an unrecognised shape is treated as no cycle"
-        passed=$((passed + 1))
-    else
-        error "an unrecognised summary was rendered anyway: $(echo "${out}" | tr '\n' ' ')"
-    fi
-
-    # The token is part of the shape. Anything but the two known values would
-    # otherwise fall through to the success path with a tick on it.
-    printf 'garbage\n9 4\npaolo-cto-arch-p620\tnest.spark.loc\n' >"${state}/tailscale-peers-summary"
-    out="$(run_status)"
-
-    total=$((total + 1))
-    if echo "${out}" | grep -q "no usable discovery record"; then
-        success "an unknown state token is treated as no cycle"
-        passed=$((passed + 1))
-    else
-        error "an unknown state token was rendered anyway: $(echo "${out}" | tr '\n' ' ')"
-    fi
-
-    # An empty or truncated record must not take the whole command down: read
-    # returns non-zero at end of file, and the CLI runs under errexit.
-    : >"${state}/tailscale-peers-summary"
-    total=$((total + 1))
-    if run_status | grep -q "no usable discovery record"; then
-        success "an empty record is reported rather than ending the command"
-        passed=$((passed + 1))
-    else
-        error "an empty record did not produce the warning: $(run_status | tr '\n' ' ')"
-    fi
-
-    printf 'ok\n' >"${state}/tailscale-peers-summary"
-    total=$((total + 1))
-    if run_status | grep -q "no usable discovery record"; then
-        success "a record missing its counts is reported rather than ending the command"
-        passed=$((passed + 1))
-    else
-        error "a truncated record did not produce the warning: $(run_status | tr '\n' ' ')"
-    fi
-
-    # A count with a leading zero is not a shape this service writes, and bash
-    # reads it as octal, so 08 is both wrong and an arithmetic error.
-    printf 'ok\n9 08\n' >"${state}/tailscale-peers-summary"
-    total=$((total + 1))
-    if run_status 2>&1 | grep -q "no usable discovery record"; then
-        success "a count with a leading zero is treated as an unrecognised record"
-        passed=$((passed + 1))
-    else
-        error "a leading-zero count was rendered: $(run_status 2>&1 | tr '\n' ' ')"
-    fi
-
-    # A row is a name, a tab and its hostnames. Anything else is not a row this
-    # service writes, and counting it invents a machine or a hostname.
-    printf 'ok\n9 4\ndesktop\n' >"${state}/tailscale-peers-summary"
-    total=$((total + 1))
-    if run_status | grep -q "no usable discovery record"; then
-        success "a machine row without hostnames is an unrecognised record"
-        passed=$((passed + 1))
-    else
-        error "a row with no hostnames was counted: $(run_status | tr '\n' ' ')"
-    fi
-
-    printf 'ok\n9 4\ndesktop\tapp.loc\tsomething\n' >"${state}/tailscale-peers-summary"
-    total=$((total + 1))
-    if run_status | grep -q "no usable discovery record"; then
-        success "a machine row with an extra column is an unrecognised record"
-        passed=$((passed + 1))
-    else
-        error "a row with an extra column was rendered: $(run_status | tr '\n' ' ')"
-    fi
-
-    rm -rf "${home}" "${defs}"
-    log "Status summary tests: ${passed}/${total} passed"
-    [ "${passed}" -eq "${total}" ]
-}
+)
 
 test_refresh_peers() {
     local passed=0 total=0
@@ -2812,6 +2675,7 @@ STATE
         HOME="${home}" \
             PATH="${stub_dir}:/usr/bin:/bin" \
             HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT="${1:-3}" \
+            HTTP_PROXY_TAILSCALE_SOCKET="${home}/absent.sock" \
             HTTP_PROXY_TAILSCALE_SOURCE="${3:-socket}" \
             PROBE_STATE="${PROBE_STATE:-}" \
             TAILSCALE_ENABLED_OVERRIDE="${2:-true}" \
@@ -2922,6 +2786,7 @@ for a in "$@"; do
   if [ "$a" = "ps" ]; then echo "http-proxy"; echo "tailscale_peers"; exit 0; fi
   if [ "$a" = "kill" ]; then
     printf '{\n  "updatedAt": "2026-01-01T00:00:09.123456789Z",\n  "source": "socket",\n  "peers": []\n}\n' >"${PROBE_STATE}/tailscale-peers.json"
+    printf '2026-01-01T00:00:09.123456789Z\n' >"${PROBE_STATE}/tailscale-peers-completed-at"
     exit 0
   fi
 done
@@ -2933,8 +2798,8 @@ STUB
     out="$(PROBE_STATE="${state}" run_refresh 5 true)"
 
     total=$((total + 1))
-    if echo "${out}" | grep -q "STALE-REPORT-MARKER"; then
-        error "a cycle still being written was reported as complete"
+    if echo "${out}" | grep -q "exit=0"; then
+        error "a periodic cycle was reported as the requested refresh"
     else
         success "a cycle is not reported complete until the barrier moves"
         passed=$((passed + 1))
@@ -2950,6 +2815,9 @@ for a in "$@"; do
     printf '{\n  "updatedAt": "2026-01-01T00:00:09.123456789Z",\n  "source": "socket",\n  "peers": []\n}\n' >"${PROBE_STATE}/tailscale-peers.json"
     printf 'Tailnet peers, from the cycle at 2026-01-01T00:00:09Z\nFRESH-REPORT-MARKER\n' >"${PROBE_STATE}/tailscale-peers.txt"
     printf '2026-01-01T00:00:09.123456789Z' >"${PROBE_STATE}/tailscale-peers-completed-at"
+    for request in "${PROBE_STATE}"/.peers-refresh-*; do
+      [ ! -f "${request}" ] || printf 'done\n' >"${request}"
+    done
     exit 0
   fi
 done
@@ -2971,7 +2839,7 @@ STUB
 
     total=$((total + 1))
     if awk '/^tailscale-peers\)/,/^  ;;/' bin/spark-http-proxy | grep -q "tailscale_refresh_peers" &&
-        awk '/^tailscale-peers\)/,/^  ;;/' bin/spark-http-proxy | grep -q "show_tailscale_peers"; then
+        awk '/^tailscale-peers\)/,/^  ;;/' bin/spark-http-proxy | grep -q "peers_status"; then
         success "--refresh runs a cycle and then renders through the normal path"
         passed=$((passed + 1))
     else
@@ -2990,6 +2858,104 @@ STUB
     log "Refresh peers tests: ${passed}/${total} passed"
     [ "${passed}" -eq "${total}" ]
 }
+
+test_peers_command_group() (
+    local home defs work record
+    work="$(mktemp -d)"
+    trap 'rm -rf "${work}"' EXIT
+    home="${work}/home"
+    record="${home}/.local/spark/http-proxy/optional-stacks"
+    defs="${work}/definitions"
+    mkdir -p "${home}"
+    ln -s "$(pwd)/bin/lib" "${work}/lib"
+    sed '/^case "$1" in/,$d' bin/spark-http-proxy >"${defs}"
+    export HOME="${home}" XDG_CONFIG_HOME="${home}/.config"
+    export HTTP_PROXY_NETBIRD_ENABLED=false
+    export HTTP_PROXY_TAILSCALE_SOCKET="${work}/absent.sock"
+    # shellcheck source=/dev/null
+    . "${defs}"
+
+    local docker_log="${work}/docker.log" checks_fail=true login_fail=false running=false
+    local timer_log="${work}/systemctl.log"
+    dc_tailscale() {
+        printf '%s\n' "$*" >>"${docker_log}"
+        if [[ "$*" == *" check-status "* ]]; then
+            [[ "${checks_fail}" == "false" ]]
+        elif [[ "$*" == *" login netbird" ]]; then
+            [[ "${login_fail}" == "false" ]] || return 1
+            printf 'fixture\n' >"${NETBIRD_SNAPSHOT_FILE}"
+        elif [[ "$*" == "kill -s SIGHUP tailscale_peers" ]]; then
+            [[ -s "${NETBIRD_STATUS_FILE}" && -s "${TAILSCALE_STATUS_FILE}" ]] || return 1
+            local request
+            for request in "${STATE_DIR}"/.peers-refresh-*; do
+                [[ ! -f "${request}" ]] || printf 'done\n' >"${request}"
+            done
+        fi
+    }
+    systemctl() { printf '%s\n' "$*" >>"${timer_log}"; }
+    is_running() { [[ "${running}" == "true" ]]; }
+    resolve_netbird_client() { printf '%s\n' fixture_netbird; }
+    resolve_tailscale_client() { printf '%s\n' fixture_tailscale; }
+    fixture_netbird() { printf '{"netbirdIp":"10.12.0.1/16"}\n'; }
+    fixture_tailscale() { printf '{"BackendState":"Running"}\n'; }
+
+    if needs_prerequisites peers write-status; then
+        error "the scheduled writer requires Docker"
+        return 1
+    fi
+    peers_command write-status && [[ -s "${NETBIRD_STATUS_FILE}" && -s "${TAILSCALE_STATUS_FILE}" ]] || return 1
+
+    if peers_command enable >/dev/null 2>&1 || peers_command login tailscale >/dev/null 2>&1 ||
+        peers_command enable netbird >/dev/null 2>&1 || [[ -e "${record}" ]]; then
+        error "a rejected option or client check saved a network choice"
+        return 1
+    fi
+    checks_fail=false
+    login_fail=true
+    if peers_command enable netbird >/dev/null 2>&1 || [[ -e "${record}" ]]; then
+        error "an unsuccessful login saved a network choice"
+        return 1
+    fi
+    login_fail=false
+    peers_command enable netbird >/dev/null || return 1
+    grep -qx 'netbird=true' "${record}" && [[ "${NETBIRD_ENABLED}" == "false" ]] ||
+        { error "the explicit environment choice did not override the saved value"; return 1; }
+    grep -Fq -- "--rm -it --no-deps --user $(id -u):$(id -g) tailscale_peers /usr/local/bin/peers login netbird" "${docker_log}" ||
+        { error "login did not use a throwaway container as the host user"; return 1; }
+
+    NETBIRD_OVERRIDE=
+    peers_command enable netbird >/dev/null || return 1
+    if grep -q '^up ' "${docker_log}"; then
+        error "enable started a stopped proxy"
+        return 1
+    fi
+    if [[ "${OSTYPE}" == linux* ]]; then
+        grep -q 'OnUnitActiveSec=30s' "${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.timer" ||
+            { error "enable did not install the 30-second user timer"; return 1; }
+    fi
+
+    running=true
+    peers_command refresh >/dev/null || return 1
+    grep -qx 'kill -s SIGHUP tailscale_peers' "${docker_log}" || return 1
+    printf 'filtered\n' >"${TAILSCALE_RENDERED_FILE}"
+    printf 'complete\n' >"${PEERS_ALL_FILE}"
+    printf '{"view":"all"}\n' >"${TAILSCALE_STATE_FILE}"
+    printf '{"view":"contacted"}\n' >"${PEERS_CONTACTED_JSON}"
+    [[ "$(peers_command)" == "filtered" && "$(peers_command status --all)" == "complete" &&
+        "$(peers_command status --json)" == '{"view":"contacted"}' &&
+        "$(peers_command status --all --json)" == '{"view":"all"}' ]] || return 1
+    running=false
+    [[ "$(peers_command status 2>"${work}/warning")" == "filtered" ]] || return 1
+    grep -q 'stopped' "${work}/warning" || return 1
+
+    peers_command disable netbird >/dev/null || return 1
+    grep -qx 'netbird=false' "${record}" || return 1
+    if [[ -e "${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.timer" ]]; then
+        error "disable left the unused status timer"
+        return 1
+    fi
+    success "peers validates before saving, honours overrides, refreshes both clients, and selects service-rendered reports"
+)
 
 test_tailscale_peer_routing() {
     local passed=0 total=0
@@ -3525,6 +3491,10 @@ main() {
     test_status_agent && agent_passed=1
     [ "$agent_passed" -eq 1 ] && passed=$((passed + 1))
 
+    log "Testing the peers command group..."
+    total=$((total + 1))
+    test_peers_command_group && passed=$((passed + 1))
+
     # Tailnet peer routing: brings up a second proxy of its own, and removes it.
     log "Testing tailnet peer routing..."
     total=$((total + 1))
@@ -3573,9 +3543,6 @@ main() {
     fi
 }
 
-# Handle script interruption
-trap cleanup EXIT
-
 # Help message
 if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "HTTP Proxy Integration Test Script"
@@ -3592,6 +3559,9 @@ fi
 if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
     return 0
 fi
+
+# Handle script interruption
+trap cleanup EXIT
 
 # Run tests and capture exit code
 main "$@"

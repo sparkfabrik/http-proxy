@@ -16,6 +16,7 @@ import (
 	"github.com/sparkfabrik/http-proxy/pkg/config"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
 	"github.com/sparkfabrik/http-proxy/pkg/netbird"
+	"github.com/sparkfabrik/http-proxy/pkg/statefile"
 	"github.com/sparkfabrik/http-proxy/pkg/tailscale"
 	"github.com/sparkfabrik/http-proxy/pkg/traefikapi"
 	"gopkg.in/yaml.v3"
@@ -84,13 +85,15 @@ type Report struct {
 	RefreshInterval string    `json:"refreshInterval"`
 	Source          string    `json:"source"`
 	// SourceUpdatedAt is when the status document the cycle used was produced.
-	SourceUpdatedAt time.Time       `json:"sourceUpdatedAt,omitzero"`
-	SourceError     string          `json:"sourceError,omitempty"`
-	LocalError      string          `json:"localError,omitempty"`
-	Peers           []PeerReport    `json:"peers"`
-	Collisions      []Collision     `json:"collisions,omitempty"`
-	Networks        []NetworkReport `json:"networks"`
-	LocalFix        string          `json:"localFix,omitempty"`
+	SourceUpdatedAt     time.Time       `json:"sourceUpdatedAt,omitzero"`
+	SourceError         string          `json:"sourceError,omitempty"`
+	LocalError          string          `json:"localError,omitempty"`
+	Peers               []PeerReport    `json:"peers"`
+	Collisions          []Collision     `json:"collisions,omitempty"`
+	Networks            []NetworkReport `json:"networks"`
+	LocalFix            string          `json:"localFix,omitempty"`
+	Warnings            []PeerWarning   `json:"warnings,omitempty"`
+	certificateHostname string
 }
 
 // PeerReport is one machine's contribution, or why it made none.
@@ -131,6 +134,8 @@ type discovery struct {
 	overlapSource tailscale.Source
 	applied       map[string]ownedRoutes
 	sourceFailing bool
+	stateOwner    statefile.Owner
+	enableOrigins [2]string
 }
 
 func newDiscovery(cfg *config.TailscaleConfig, log *logger.Logger, source tailscale.Source, probe probeFunc) *discovery {
@@ -148,17 +153,18 @@ func newDiscovery(cfg *config.TailscaleConfig, log *logger.Logger, source tailsc
 func httpProbe(ctx context.Context, baseURL string) (traefikapi.Result, error) {
 	client := traefikapi.NewWithTimeout(baseURL, probeTimeout)
 
-	declared, installationID, err := client.Declaration(ctx)
+	info, err := client.PeerInfo(ctx)
 	if err != nil {
 		return traefikapi.Result{}, err
 	}
-	if !declared {
+	if !info.Declared {
 		return traefikapi.Result{}, traefikapi.ErrUndeclared
 	}
 
 	routers, err := client.Routers(ctx)
 	result := traefikapi.Routes(routers)
-	result.InstallationID = installationID
+	result.InstallationID = info.InstallationID
+	result.SnapshotCreatedAt = info.SnapshotCreatedAt
 	return result, err
 }
 
@@ -166,6 +172,9 @@ func httpProbe(ctx context.Context, baseURL string) (traefikapi.Result, error) {
 func (d *discovery) runCycle(ctx context.Context) *Report {
 	report := d.newReport()
 	candidates := d.discoverNetworks(ctx, report)
+	if err := d.publishSnapshot(report.Networks[1].SnapshotCreatedAt); err != nil {
+		d.logger.Warn("Could not publish NetBird snapshot time", "error", err)
+	}
 	d.withdrawIneligible(candidates)
 
 	local, err := d.localHosts(ctx)
@@ -188,6 +197,7 @@ func (d *discovery) runCycle(ctx context.Context) *Report {
 			retained = append(retained, previous)
 		}
 		report.recordPeers(results, retained)
+		report.snapshotWarnings(results)
 		return report
 	}
 
@@ -217,6 +227,7 @@ func (d *discovery) runCycle(ctx context.Context) *Report {
 	d.applied = applied
 	d.reconcileApplied()
 	report.recordPeers(probed, forwarding)
+	report.snapshotWarnings(probed)
 	report.Collisions = collisions
 	return report
 }
@@ -259,13 +270,14 @@ func (d *discovery) discover(ctx context.Context) ([]candidate, *tailscale.Statu
 	peers := status.Peers()
 	candidates := make([]candidate, 0, len(peers))
 	for _, peer := range peers {
-		candidates = append(candidates, candidate{
-			id:         peer.ID,
-			network:    tailscaleNetwork,
-			name:       peer.Name,
-			address:    peer.Address,
+		c := candidate{
+			id: peer.ID, network: tailscaleNetwork, name: peer.Name, address: peer.Address,
 			skipReason: peer.SkipReason,
-		})
+		}
+		if peer.SkipReason == tailscale.SkipOffline || peer.SkipReason == tailscale.SkipNoAddress {
+			c.fix = "Check tailscale status on that device and run tailscale up if disconnected."
+		}
+		candidates = append(candidates, c)
 	}
 	return candidates, status, nil
 }
@@ -300,14 +312,15 @@ func sortCandidates(candidates []candidate) []candidate {
 // probeResult is what one machine gave this cycle.
 type probeResult struct {
 	candidate
-	status         string
-	state          string
-	reason         string
-	retryAt        time.Time
-	contacted      bool
-	installationID string
-	routes         []traefikapi.Route
-	rejected       []string
+	status            string
+	state             string
+	reason            string
+	retryAt           time.Time
+	contacted         bool
+	installationID    string
+	snapshotCreatedAt time.Time
+	routes            []traefikapi.Route
+	rejected          []string
 }
 
 func (d *discovery) probeCandidates(ctx context.Context, candidates []candidate) []probeResult {
@@ -352,7 +365,7 @@ func (d *discovery) probeCandidate(ctx context.Context, c candidate) probeResult
 	delete(d.states, c.id)
 	return probeResult{
 		candidate: c, status: statusOK, routes: result.Routes, rejected: result.Rejected,
-		contacted: true, installationID: result.InstallationID,
+		contacted: true, installationID: result.InstallationID, snapshotCreatedAt: result.SnapshotCreatedAt,
 	}
 }
 
@@ -654,17 +667,29 @@ func (d *discovery) writeReport(report *Report) error {
 	if err := os.MkdirAll(filepath.Dir(d.config.StateFile), stateDirPermissions); err != nil {
 		return fmt.Errorf("failed to create the state directory: %w", err)
 	}
-	if err := writeFileAtomically(d.config.StateFile, data, stateFilePermissions); err != nil {
+	if err := d.stateOwner.Write(d.config.StateFile, data, stateFilePermissions); err != nil {
 		return err
 	}
-	if err := writeFileAtomically(renderedStateFile(d.config.StateFile), []byte(report.Render()), stateFilePermissions); err != nil {
+	contacted := report.contactedOnly()
+	shortJSON, err := json.MarshalIndent(contacted, "", "  ")
+	if err != nil {
 		return err
+	}
+	for path, content := range map[string][]byte{
+		renderedStateFile(d.config.StateFile):                   []byte(contacted.Render()),
+		derivedStateFile(d.config.StateFile, "-all.txt"):        []byte(report.Render()),
+		derivedStateFile(d.config.StateFile, "-contacted.json"): shortJSON,
+		derivedStateFile(d.config.StateFile, "-brief"):          []byte(report.brief()),
+	} {
+		if err := d.stateOwner.Write(path, content, stateFilePermissions); err != nil {
+			return err
+		}
 	}
 	if err := d.writeSummary(report); err != nil {
 		return err
 	}
 	// Written last, so a reader that sees it change knows the rest is on disk.
-	return writeFileAtomically(completedStateFile(d.config.StateFile),
+	return d.stateOwner.Write(completedStateFile(d.config.StateFile),
 		[]byte(report.UpdatedAt.Format(time.RFC3339Nano)), stateFilePermissions)
 }
 
@@ -704,7 +729,7 @@ func (d *discovery) writeSummary(report *Report) error {
 	}
 	fmt.Fprintf(&b, "%d %d\n", considered, contacted)
 	b.WriteString(machines.String())
-	return writeFileAtomically(path, []byte(b.String()), stateFilePermissions)
+	return d.stateOwner.Write(path, []byte(b.String()), stateFilePermissions)
 }
 
 func writeFileAtomically(path string, data []byte, permissions os.FileMode) error {
@@ -754,16 +779,20 @@ func (d *discovery) reconcileConfigs(keep map[string]struct{}) error {
 // candidateReports describes machines not probed this cycle.
 // recordPeers pairs each outcome with the routes that are on disk.
 func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
-	hosts := make(map[string][]string, len(owned))
+	machines := make(map[string]ownedRoutes, len(owned))
 	for _, machine := range owned {
-		hosts[machine.id] = machine.hosts
+		machines[machine.id] = machine
 	}
 
 	for _, result := range results {
+		machine := machines[result.id]
+		if r.certificateHostname == "" {
+			r.certificateHostname = firstCertificateHostname(machine.routes)
+		}
 		peer := PeerReport{
 			Name: result.name, Address: result.address, Status: result.status,
 			State: result.state, Reason: result.reason, Fix: result.fix, Contacted: result.contacted,
-			RetryAt: result.retryAt, Hosts: hosts[result.id], RejectedRules: result.rejected,
+			RetryAt: result.retryAt, Hosts: machine.hosts, RejectedRules: result.rejected,
 		}
 		switch {
 		case len(peer.Hosts) > 0:

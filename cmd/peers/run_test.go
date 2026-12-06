@@ -381,3 +381,28 @@ func TestAnUnreadableSummaryIsNotReplacedWithZeroes(t *testing.T) {
 		t.Errorf("summary changed from %q to %q", before, after)
 	}
 }
+
+func TestRefreshAcknowledgesOnlyRequestsClaimedBeforeItsCycle(t *testing.T) {
+	cfg := &config.TailscaleConfig{Enabled: true}
+	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, &fakeProbe{})
+	dir := filepath.Dir(cfg.StateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(dir, ".peers-refresh-first")
+	second := filepath.Join(dir, ".peers-refresh-second")
+	writePeerFixture(t, first, "")
+	requests := d.refreshRequests()
+	writePeerFixture(t, second, "")
+	d.acknowledgeRefresh(requests)
+	for path, want := range map[string]string{first: "done\n", second: ""} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q, want %q (err %v)", path, got, want, err)
+		}
+	}
+	pending := d.refreshRequests()
+	if len(pending) != 1 || pending[0] != second {
+		t.Fatalf("next cycle's requests = %v, want only %s", pending, second)
+	}
+}

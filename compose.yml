@@ -11,6 +11,8 @@ services:
       - "${LOCAL_HOME:-$HOME}/.local/spark/http-proxy/state:/state"
     command: ["sh", "-c", "/usr/local/bin/dinghy-layer"]
     environment:
+      - HTTP_PROXY_HOST_UID=${HTTP_PROXY_HOST_UID:-}
+      - HTTP_PROXY_HOST_GID=${HTTP_PROXY_HOST_GID:-}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     labels:
       - "traefik.enable=false"
@@ -67,6 +69,14 @@ services:
     # Runs as PID 1, receiving the SIGTERM that makes it withdraw its routes.
     command: ["/usr/local/bin/peers", "serve"]
     environment:
+      - HTTP_PROXY_HOST_UID=${HTTP_PROXY_HOST_UID:-}
+      - HTTP_PROXY_HOST_GID=${HTTP_PROXY_HOST_GID:-}
+      - HTTP_PROXY_NETBIRD_ENABLED=${HTTP_PROXY_NETBIRD_ENABLED:-false}
+      - HTTP_PROXY_NETBIRD_STATUS_MAX_AGE=${HTTP_PROXY_NETBIRD_STATUS_MAX_AGE:-10m}
+      - HTTP_PROXY_NETBIRD_ISSUER=${HTTP_PROXY_NETBIRD_ISSUER:-}
+      - HTTP_PROXY_NETBIRD_CLIENT_ID=${HTTP_PROXY_NETBIRD_CLIENT_ID:-}
+      - HTTP_PROXY_TAILSCALE_ENABLED_ORIGIN=${HTTP_PROXY_TAILSCALE_ENABLED_ORIGIN:-}
+      - HTTP_PROXY_NETBIRD_ENABLED_ORIGIN=${HTTP_PROXY_NETBIRD_ENABLED_ORIGIN:-}
       - HTTP_PROXY_TAILSCALE_ENABLED=${HTTP_PROXY_TAILSCALE_ENABLED:-false}
       - HTTP_PROXY_TAILSCALE_SOURCE=${HTTP_PROXY_TAILSCALE_SOURCE:-socket}
       - HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL=${HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL:-60s}
@@ -99,6 +109,7 @@ services:
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-info}
       # Read by the entrypoint, which clears peer routes when they are disabled
+      - HTTP_PROXY_NETBIRD_ENABLED=${HTTP_PROXY_NETBIRD_ENABLED:-false}
       - HTTP_PROXY_TAILSCALE_ENABLED=${HTTP_PROXY_TAILSCALE_ENABLED:-false}
     labels:
       - "traefik.enable=false"

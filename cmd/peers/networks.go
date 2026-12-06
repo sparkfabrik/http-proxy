@@ -19,17 +19,19 @@ const (
 var tailscaleRange = netip.MustParsePrefix("100.64.0.0/10")
 
 type NetworkReport struct {
-	Name            string       `json:"name"`
-	Enabled         bool         `json:"enabled"`
-	Trust           string       `json:"trust"`
-	Source          string       `json:"source"`
-	SourceUpdatedAt time.Time    `json:"sourceUpdatedAt,omitzero"`
-	SourceError     string       `json:"sourceError,omitempty"`
-	Fix             string       `json:"fix,omitempty"`
-	SnapshotOwner   string       `json:"snapshotOwner,omitempty"`
-	SnapshotAge     string       `json:"snapshotAge,omitempty"`
-	NotContacted    int          `json:"notContacted"`
-	Peers           []PeerReport `json:"peers"`
+	Name              string       `json:"name"`
+	EnabledFrom       string       `json:"enabledFrom,omitempty"`
+	Enabled           bool         `json:"enabled"`
+	Trust             string       `json:"trust"`
+	Source            string       `json:"source"`
+	SourceUpdatedAt   time.Time    `json:"sourceUpdatedAt,omitzero"`
+	SourceError       string       `json:"sourceError,omitempty"`
+	Fix               string       `json:"fix,omitempty"`
+	SnapshotOwner     string       `json:"snapshotOwner,omitempty"`
+	SnapshotCreatedAt time.Time    `json:"snapshotCreatedAt,omitzero"`
+	SnapshotAge       string       `json:"snapshotAge,omitempty"`
+	NotContacted      int          `json:"notContacted"`
+	Peers             []PeerReport `json:"peers"`
 }
 
 func (d *discovery) newReport() *Report {
@@ -39,8 +41,8 @@ func (d *discovery) newReport() *Report {
 		RefreshInterval: d.config.RefreshInterval.String(),
 		Source:          d.config.Source,
 		Networks: []NetworkReport{
-			{Name: tailscaleNetwork, Enabled: d.config.Enabled, Trust: "same Tailscale user", Source: d.config.Source, Peers: []PeerReport{}},
-			{Name: netbirdNetwork, Enabled: d.netbird.Enabled, Trust: "NetBird device snapshot", Source: "file", Peers: []PeerReport{}},
+			{Name: tailscaleNetwork, Enabled: d.config.Enabled, EnabledFrom: d.enableOrigins[0], Trust: "same Tailscale user", Source: d.config.Source, Peers: []PeerReport{}},
+			{Name: netbirdNetwork, Enabled: d.netbird.Enabled, EnabledFrom: d.enableOrigins[1], Trust: "NetBird device snapshot", Source: "file", Peers: []PeerReport{}},
 		},
 	}
 }
@@ -70,6 +72,11 @@ func (d *discovery) discoverNetworks(ctx context.Context, report *Report) []cand
 	}
 
 	var nb *netbird.Status
+	if !nbReport.Enabled && d.netbird.SnapshotFile != "" {
+		if snapshot, err := netbird.ReadSnapshot(d.netbird.SnapshotFile); err == nil {
+			nbReport.SnapshotCreatedAt = snapshot.CreatedAt
+		}
+	}
 	if d.netbird.StatusFile != "" {
 		var err error
 		nb, err = netbird.ReadStatus(d.netbird.StatusFile, report.UpdatedAt, d.netbird.StatusMaxAge)
@@ -100,6 +107,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 	}
 	snapshot, snapshotErr := netbird.ReadSnapshot(d.netbird.SnapshotFile)
 	if snapshot != nil {
+		report.SnapshotCreatedAt = snapshot.CreatedAt
 		report.SnapshotOwner = snapshot.Owner
 		report.SnapshotAge = now.Sub(snapshot.CreatedAt).Round(time.Second).String()
 	}
@@ -124,7 +132,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 				case netbird.SavedIPDiffers, netbird.NotSaved:
 					c.fix = "Run spark-http-proxy peers login netbird to update your device snapshot."
 				case netbird.NotOnNetwork:
-					c.fix = "Check NetBird on the saved device, then run spark-http-proxy peers refresh."
+					c.fix = "Check NetBird on the saved device or run spark-http-proxy peers login netbird to update your device snapshot."
 				}
 				candidates = append(candidates, c)
 			}
@@ -133,9 +141,17 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 	}
 	report.SourceError = snapshotErr.Error()
 	report.Fix = "Run spark-http-proxy peers login netbird."
-	// Status was readable, so we know how many peers the trust failure excluded.
-	report.NotContacted = len(status.Peers.Details)
-	return nil
+	// Status was readable, so --all can explain why these peers were skipped.
+	candidates := make([]candidate, 0, len(status.Peers.Details))
+	for _, peer := range status.Peers.Details {
+		address, _ := netip.ParseAddr(peer.IP) // ReadStatus already validated it.
+		candidates = append(candidates, candidate{
+			id:      netbirdNetwork + ":" + peer.FQDN + ":" + address.Unmap().String(),
+			network: netbirdNetwork, name: peer.FQDN, address: address.Unmap().String(),
+			skipState: statusSkipped, skipReason: "NetBird device snapshot unavailable", fix: report.Fix,
+		})
+	}
+	return candidates
 }
 
 // mergeInstallations keeps NetBird's route table when both addresses declare

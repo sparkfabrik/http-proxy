@@ -14,6 +14,7 @@ import (
 	"github.com/sparkfabrik/http-proxy/pkg/config"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
 	"github.com/sparkfabrik/http-proxy/pkg/netbirdlogin"
+	"github.com/sparkfabrik/http-proxy/pkg/statefile"
 	"github.com/sparkfabrik/http-proxy/pkg/tailscale"
 )
 
@@ -32,6 +33,11 @@ func main() {
 		}, os.Stdout)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s\n", err)
+			os.Exit(1)
+		}
+	case len(os.Args) == 3 && os.Args[1] == "check-status" && (os.Args[2] == tailscaleNetwork || os.Args[2] == netbirdNetwork):
+		if err := checkStatus(ctx, os.Args[2], os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	default:
@@ -55,8 +61,19 @@ func serve(ctx context.Context) {
 		os.Exit(1)
 	}
 
+	owner, err := statefile.HostOwner()
+	if err == nil {
+		err = owner.HandBack("/state")
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Host state ownership: %v\n", err)
+		os.Exit(1)
+	}
+
 	d := newDiscovery(cfg, log, source, httpProbe)
 	d.netbird = config.LoadNetBird()
+	d.stateOwner = owner
+	d.enableOrigins = [2]string{os.Getenv("HTTP_PROXY_TAILSCALE_ENABLED_ORIGIN"), os.Getenv("HTTP_PROXY_NETBIRD_ENABLED_ORIGIN")}
 	if cfg.Source == config.TailscaleSourceSocket {
 		// The host can publish Tailscale status even when peer routing does
 		// not mount the daemon socket.
@@ -131,11 +148,18 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 	defer timer.Stop()
 
 	retry := localRetryInitial
+	forced := false
 
 	for {
+		var requested []string
+		if forced {
+			requested = d.refreshRequests()
+		}
 		report := d.runCycle(ctx)
 		if err := d.writeReport(report); err != nil {
 			d.logger.Error("Failed to write the peer report", "error", err, "state_file", d.config.StateFile)
+		} else {
+			d.acknowledgeRefresh(requested)
 		}
 
 		// A cycle that read nothing locally probed nothing, so it is retried
@@ -152,7 +176,9 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 		case <-ctx.Done():
 			return
 		case <-hup:
+			forced = true
 		case <-timer.C:
+			forced = false
 		}
 	}
 }

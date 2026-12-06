@@ -110,23 +110,48 @@ func (c *Client) Declares(ctx context.Context) (bool, error) {
 
 // Declaration also returns the installation identifier, empty for an older proxy.
 func (c *Client) Declaration(ctx context.Context) (bool, string, error) {
+	info, err := c.PeerInfo(ctx)
+	return info.Declared, info.InstallationID, err
+}
+
+const SnapshotMiddlewareName = "spark-http-proxy-netbird-snapshot"
+const SnapshotHeader = "X-Spark-Http-Proxy-NetBird-Snapshot"
+
+type PeerMetadata struct {
+	Declared          bool
+	InstallationID    string
+	SnapshotCreatedAt time.Time
+}
+
+// PeerInfo reads the declaration and optional snapshot timestamp in one request.
+func (c *Client) PeerInfo(ctx context.Context) (PeerMetadata, error) {
 	var middlewares []Middleware
 	if err := c.get(ctx, MiddlewaresPath, &middlewares); err != nil {
-		return false, "", err
+		return PeerMetadata{}, err
 	}
-
+	var info PeerMetadata
 	for _, middleware := range middlewares {
 		name, _, _ := strings.Cut(middleware.Name, "@")
-		if name == ProxyDeclarationName && middleware.Provider == "file" && middleware.Status == "enabled" {
+		if middleware.Provider != "file" || middleware.Status != "enabled" {
+			continue
+		}
+		switch name {
+		case ProxyDeclarationName:
+			info.Declared = true
 			for header, value := range middleware.Headers.CustomResponseHeaders {
 				if strings.EqualFold(header, declarationHeader) && value != "1" {
-					return true, value, nil
+					info.InstallationID = value
 				}
 			}
-			return true, "", nil
+		case SnapshotMiddlewareName:
+			for header, value := range middleware.Headers.CustomResponseHeaders {
+				if strings.EqualFold(header, SnapshotHeader) {
+					info.SnapshotCreatedAt, _ = time.Parse(time.RFC3339Nano, value)
+				}
+			}
 		}
 	}
-	return false, "", nil
+	return info, nil
 }
 
 // Routers returns the HTTP routers the proxy reports, sorted by name.
@@ -166,8 +191,9 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 // Result is what a machine's routing table reduces to: the routes worth
 // forwarding, and the rules that were refused.
 type Result struct {
-	InstallationID string
-	Routes         []Route
+	InstallationID    string
+	SnapshotCreatedAt time.Time
+	Routes            []Route
 	// Rejected holds rules refused for not being host-constrained.
 	Rejected []string
 }

@@ -371,3 +371,17 @@ func TestProbeDoesNotFollowRedirectsOrUseProxyEnvironment(t *testing.T) {
 		t.Fatalf("redirect response = %v, want the original 302", err)
 	}
 }
+
+func TestPeerInfoReadsSeparateSnapshotTimestamp(t *testing.T) {
+	const document = `[
+	  {"name":"spark-http-proxy@file","provider":"file","status":"enabled"},
+	  {"name":"spark-http-proxy-netbird-snapshot@file","provider":"file","status":"enabled",
+	    "headers":{"customResponseHeaders":{"X-Spark-Http-Proxy-NetBird-Snapshot":"2026-01-02T03:04:05Z"}}}
+	]`
+	server := httptest.NewServer(declarationHandler(document))
+	defer server.Close()
+	info, err := New(server.Client(), server.URL).PeerInfo(t.Context())
+	if err != nil || !info.Declared || !info.SnapshotCreatedAt.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Fatalf("peer info = %+v, %v", info, err)
+	}
+}

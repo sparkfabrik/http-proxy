@@ -4,6 +4,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sparkfabrik/http-proxy/pkg/config"
+	"github.com/sparkfabrik/http-proxy/pkg/traefikapi"
 )
 
 func testReport() *Report {
@@ -328,5 +331,54 @@ func TestRenderKeepsTheReasonForExcludedMachines(t *testing.T) {
 	out := r.Render()
 	if !strings.Contains(out, "another account") {
 		t.Errorf("the summary promises the reason is in the table and it is not:\n%s", out)
+	}
+}
+
+func TestStatusShowsForwardedMachinesAndCertificateExample(t *testing.T) {
+	cfg := &config.TailscaleConfig{Enabled: true}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": {hostRoute("local.loc")},
+		peerURL("100.64.0.2"):    {wildcardRoute("^.*[.]remote[.]loc$"), hostRoute("local.loc"), hostRoute("app.loc"), hostRoute("api.loc")},
+		peerURL("100.64.0.3"):    {hostRoute("docs.loc")},
+	}}
+	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
+	report := d.runCycle(t.Context())
+	wantCommand := "spark-http-proxy certs generate 'app.loc'"
+	filtered := report.contactedOnly()
+	for _, out := range []string{report.brief(), filtered.Render(), report.Render()} {
+		for _, want := range []string{
+			"machine-b", "app.loc, api.loc", "machine-c", "docs.loc",
+			"Over HTTPS each needs a certificate here, for example:", wantCommand,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("report lacks %q:\n%s", want, out)
+			}
+		}
+	}
+	if got := strings.SplitN(report.brief(), "\n", 2)[0]; got != "Peer routing: 2 machines forwarding 4 hostnames." {
+		t.Errorf("summary line = %q", got)
+	}
+}
+
+func TestStatusSaysNothingForwardedWithoutCertificateAdvice(t *testing.T) {
+	cfg := &config.TailscaleConfig{Enabled: true}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{"http://http-proxy:8080": nil}}
+	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
+	report := d.runCycle(t.Context())
+	if got := report.brief(); got != "Peer routing: nothing forwarded.\n" {
+		t.Errorf("summary = %q", got)
+	}
+	if got := report.Render(); strings.Contains(got, "certs generate") {
+		t.Errorf("report suggests a certificate without forwarding:\n%s", got)
+	}
+}
+
+func TestCertificateExampleRequiresALiteralHostname(t *testing.T) {
+	routes := []traefikapi.Route{
+		wildcardRoute("remote.loc"),
+		hostRoute("bad'hostname.loc"),
+	}
+	if got := firstCertificateHostname(routes); got != "" {
+		t.Errorf("certificate example used an invalid or non-literal hostname %q", got)
 	}
 }

@@ -57,11 +57,19 @@ stack_recorded() {
   grep -qx "${1}=true" "${OPTIONAL_STACKS_FILE}" 2>/dev/null
 }
 
-# Records an optional stack as on.
+# Records the choice and preserves the other optional stacks.
 record_stack() {
-  mkdir -p "${CONFIG_DIR}"
-  clear_stack "$1"
-  printf '%s=true\n' "$1" >>"${OPTIONAL_STACKS_FILE}"
+  local name="$1" enabled="${2:-true}" temp status=0
+  mkdir -p "${CONFIG_DIR}" || return 1
+  temp="$(mktemp "${OPTIONAL_STACKS_FILE}.XXXXXX")" || return 1
+  if [[ -f "${OPTIONAL_STACKS_FILE}" ]]; then
+    grep -vEx "${name}=(true|false)" "${OPTIONAL_STACKS_FILE}" >"${temp}" || status=$?
+  fi
+  if [[ "${status}" -gt 1 ]] || ! printf '%s=%s\n' "${name}" "${enabled}" >>"${temp}" ||
+    ! mv "${temp}" "${OPTIONAL_STACKS_FILE}"; then
+    rm -f "${temp}"
+    return 1
+  fi
 }
 
 # Removes an optional stack from the record, keeping every line boundary.
@@ -87,6 +95,10 @@ clear_stack() {
   fi
 }
 
+stack_saved() {
+  grep -qEx "$1=(true|false)" "${OPTIONAL_STACKS_FILE}" 2>/dev/null
+}
+
 # Resolves an optional stack: an explicit variable, then the record, then off.
 resolve_stack() {
   local name="$1" override="$2"
@@ -108,26 +120,38 @@ stack_origin() {
 
   if [[ -n "${override}" ]]; then
     echo "the environment"
-  elif stack_recorded "${name}"; then
+  elif stack_saved "${name}"; then
     echo "${OPTIONAL_STACKS_FILE}"
   else
     echo "the default"
   fi
 }
 
-TAILSCALE_ENABLED="$(resolve_stack tailscale "${HTTP_PROXY_TAILSCALE_ENABLED:-}")"
-TAILSCALE_ENABLED_ORIGIN="$(stack_origin tailscale "${HTTP_PROXY_TAILSCALE_ENABLED:-}")"
+TAILSCALE_OVERRIDE="${HTTP_PROXY_TAILSCALE_ENABLED:-}"
+NETBIRD_OVERRIDE="${HTTP_PROXY_NETBIRD_ENABLED:-}"
+
+resolve_peer_choices() {
+  TAILSCALE_ENABLED="$(resolve_stack tailscale "${TAILSCALE_OVERRIDE}")"
+  TAILSCALE_ENABLED_ORIGIN="$(stack_origin tailscale "${TAILSCALE_OVERRIDE}")"
+  NETBIRD_ENABLED="$(resolve_stack netbird "${NETBIRD_OVERRIDE}")"
+  NETBIRD_ENABLED_ORIGIN="$(stack_origin netbird "${NETBIRD_OVERRIDE}")"
+  if [[ "${TAILSCALE_ENABLED}" == [Tt][Rr][Uu][Ee] ]]; then TAILSCALE_ENABLED=true; else TAILSCALE_ENABLED=false; fi
+  if [[ "${NETBIRD_ENABLED}" == [Tt][Rr][Uu][Ee] ]]; then NETBIRD_ENABLED=true; else NETBIRD_ENABLED=false; fi
+}
+resolve_peer_choices
+
 METRICS_ENABLED="$(resolve_stack metrics "${HTTP_PROXY_METRICS_ENABLED:-}")"
 METRICS_ENABLED_ORIGIN="$(stack_origin metrics "${HTTP_PROXY_METRICS_ENABLED:-}")"
 
 TAILSCALE_SOCKET="${HTTP_PROXY_TAILSCALE_SOCKET:-/var/run/tailscale/tailscaled.sock}"
+TAILSCALE_SOURCE_OVERRIDE="${HTTP_PROXY_TAILSCALE_SOURCE:-}"
 
 # Sets the source from the host: the daemon socket if it is there, the
 # host-written document if it is not. An explicit setting overrides both.
 # Assigns rather than echoes, so the origin survives.
 resolve_tailscale_source() {
-  if [[ -n "${HTTP_PROXY_TAILSCALE_SOURCE:-}" ]]; then
-    TAILSCALE_SOURCE="${HTTP_PROXY_TAILSCALE_SOURCE}"
+  if [[ -n "${TAILSCALE_SOURCE_OVERRIDE}" ]]; then
+    TAILSCALE_SOURCE="${TAILSCALE_SOURCE_OVERRIDE}"
     TAILSCALE_SOURCE_ORIGIN="the environment"
   elif [[ -S "${TAILSCALE_SOCKET}" ]]; then
     TAILSCALE_SOURCE="socket"
@@ -143,10 +167,13 @@ TAILSCALE_SOURCE_ORIGIN=""
 resolve_tailscale_source
 STATE_DIR="${CONFIG_DIR}/state"
 TAILSCALE_STATUS_FILE="${STATE_DIR}/tailscale-status.json"
+NETBIRD_STATUS_FILE="${STATE_DIR}/netbird-status.json"
+NETBIRD_SNAPSHOT_FILE="${STATE_DIR}/netbird-snapshot.json"
 TAILSCALE_STATE_FILE="${STATE_DIR}/tailscale-peers.json"
 TAILSCALE_RENDERED_FILE="${STATE_DIR}/tailscale-peers.txt"
-TAILSCALE_COMPLETED_FILE="${STATE_DIR}/tailscale-peers-completed-at"
-TAILSCALE_SUMMARY_FILE="${STATE_DIR}/tailscale-peers-summary"
+PEERS_BRIEF_FILE="${STATE_DIR}/tailscale-peers-brief"
+PEERS_ALL_FILE="${STATE_DIR}/tailscale-peers-all.txt"
+PEERS_CONTACTED_JSON="${STATE_DIR}/tailscale-peers-contacted.json"
 # Read by bin/lib/hosts.sh, which shellcheck follows only with -x.
 # shellcheck disable=SC2034
 HOSTS_STATE_FILE="${STATE_DIR}/hosts.tsv"
@@ -156,7 +183,13 @@ TAILSCALE_SOCKET_OVERRIDE="$(dirname "${COMPOSE_FILE}")/compose.tailscale-socket
 TAILSCALE_STATUS_LOG="${STATE_DIR}/tailscale-status.log"
 STATUS_AGENT_LABEL="com.sparkfabrik.http-proxy.tailscale-status"
 STATUS_AGENT_PLIST="${HOME}/Library/LaunchAgents/${STATUS_AGENT_LABEL}.plist"
-STATUS_AGENT_PATH="${HTTP_PROXY_TAILSCALE_AGENT_PATH:-/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
+STATUS_SYSTEMD_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+STATUS_SYSTEMD_UNIT="spark-http-proxy-peers-status"
+STATUS_AGENT_PATH="${HTTP_PROXY_TAILSCALE_AGENT_PATH:-${PATH}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
+
+peers_enabled() {
+  [[ "${TAILSCALE_ENABLED}" == "true" || "${NETBIRD_ENABLED}" == "true" ]]
+}
 
 # Extra compose files. COMPOSE_FILE holds a single path.
 COMPOSE_FILES=("-f" "${COMPOSE_FILE}")
@@ -170,13 +203,20 @@ apply_optional_stacks() {
     profiles="metrics"
   fi
 
-  if [[ "${TAILSCALE_ENABLED}" == "true" ]]; then
-    export HTTP_PROXY_TAILSCALE_ENABLED=true
-    export HTTP_PROXY_TAILSCALE_SOURCE="${TAILSCALE_SOURCE}"
+  export HTTP_PROXY_TAILSCALE_ENABLED="${TAILSCALE_ENABLED}"
+  export HTTP_PROXY_NETBIRD_ENABLED="${NETBIRD_ENABLED}"
+  export HTTP_PROXY_TAILSCALE_ENABLED_ORIGIN="${TAILSCALE_ENABLED_ORIGIN}"
+  export HTTP_PROXY_NETBIRD_ENABLED_ORIGIN="${NETBIRD_ENABLED_ORIGIN}"
+  export HTTP_PROXY_TAILSCALE_SOURCE="${TAILSCALE_SOURCE}"
+  HTTP_PROXY_HOST_UID="$(id -u)"
+  HTTP_PROXY_HOST_GID="$(id -g)"
+  export HTTP_PROXY_HOST_UID HTTP_PROXY_HOST_GID
+
+  if peers_enabled; then
     profiles="${profiles:+${profiles},}tailscale"
 
     # Adds the socket mount, which lives in its own file.
-    if [[ "${TAILSCALE_SOURCE}" == "socket" ]]; then
+    if [[ "${TAILSCALE_SOURCE}" == "socket" && -S "${TAILSCALE_SOCKET}" ]]; then
       if [[ -f "${TAILSCALE_SOCKET_OVERRIDE}" ]]; then
         COMPOSE_FILES+=("-f" "${TAILSCALE_SOCKET_OVERRIDE}")
       else
@@ -230,6 +270,8 @@ _warn_on_unmanaged_macos_dns_files() {
   [[ ! -d "/etc/resolver" ]] && return 0
 
   local current_tlds=()
+  # The resolver reader invokes this callback by name.
+  # shellcheck disable=SC2329
   _get_current_tlds() { current_tlds+=("$1"); }
   process_tlds "_get_current_tlds"
 
@@ -306,9 +348,7 @@ configure_linux_dns() {
   local expected_content="[Resolve]\nDNS=127.0.0.1:${dns_port}\nDomains=${domains}\n"
 
   # Check if file needs to be created or updated
-  local needs_update=true
   if [[ -f "${resolved_config}" ]] && [[ "$(cat "${resolved_config}")" == "$(printf '%b' "${expected_content}")" ]]; then
-    needs_update=false
     log_success "DNS configuration is already up to date (${resolved_config})"
     return 0
   fi
@@ -349,10 +389,23 @@ _${script_name//-/_}_completion() {
     prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
     # Available commands
-    commands="version help self-test start status hosts restart start-with-metrics stop-metrics clean destroy logs dashboard grafana prometheus configure-dns completion install-completion certs upgrade self-update up down pull build ps top exec show-config start-with-tailscale stop-tailscale tailscale-peers tailscale-status"
+    commands="version help self-test start status hosts restart start-with-metrics stop-metrics clean destroy logs dashboard grafana prometheus configure-dns completion install-completion certs upgrade self-update up down pull build ps top exec show-config peers start-with-tailscale stop-tailscale tailscale-peers tailscale-status"
 
     # Available services for logs command
     services="traefik dinghy_layer join_networks dns tailscale_peers prometheus grafana"
+
+    if [[ "\${COMP_WORDS[1]}" == "peers" && "\${COMP_CWORD}" -ge 2 ]]; then
+        local choices
+        case "\${COMP_WORDS[2]}" in
+            status) choices="--all --json" ;;
+            enable|disable) choices="tailscale netbird" ;;
+            login) choices="netbird" ;;
+            *) choices="status enable disable login refresh" ;;
+        esac
+        [[ "\${COMP_CWORD}" -eq 2 ]] && choices="status enable disable login refresh"
+        COMPREPLY=( \$(compgen -W "\${choices}" -- "\${cur}") )
+        return 0
+    fi
 
     case "\${prev}" in
         logs)
@@ -439,8 +492,13 @@ show_config() {
   echo "  Certificate directory: ${CERT_DIR}"
   echo "  State directory: ${STATE_DIR}"
   echo ""
-  echo "Tailnet peer routing:"
-  echo "  Peer routing: ${TAILSCALE_ENABLED} (from ${TAILSCALE_ENABLED_ORIGIN})"
+  echo "Peer routing:"
+  show_peer_choices
+  echo "  HTTP_PROXY_NETBIRD_STATUS_MAX_AGE: ${HTTP_PROXY_NETBIRD_STATUS_MAX_AGE:-10m}"
+  echo "  HTTP_PROXY_NETBIRD_ISSUER: ${HTTP_PROXY_NETBIRD_ISSUER:-management URL + /oauth2}"
+  echo "  HTTP_PROXY_NETBIRD_CLIENT_ID: ${HTTP_PROXY_NETBIRD_CLIENT_ID:-netbird-cli}"
+  echo "  NetBird status document: ${NETBIRD_STATUS_FILE}"
+  echo "  NetBird device snapshot: ${NETBIRD_SNAPSHOT_FILE}"
   echo "  Monitoring: ${METRICS_ENABLED} (from ${METRICS_ENABLED_ORIGIN})"
   echo "  Peer routing source: ${TAILSCALE_SOURCE} (from ${TAILSCALE_SOURCE_ORIGIN})"
   echo "  HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL: ${HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL:-60s} (default: 60s)"
@@ -448,6 +506,13 @@ show_config() {
   echo "  HTTP_PROXY_TAILSCALE_SOCKET: ${HTTP_PROXY_TAILSCALE_SOCKET:-/var/run/tailscale/tailscaled.sock}"
   echo "  Tailnet status document: ${TAILSCALE_STATUS_FILE}"
   echo "  Peer report: ${TAILSCALE_STATE_FILE}"
+  echo "  HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT: ${HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT:-30s}"
+  echo "  State owner: ${HTTP_PROXY_HOST_UID}:${HTTP_PROXY_HOST_GID}"
+  if [[ "${OSTYPE}" == darwin* ]]; then
+    echo "  VPN status agent: ${STATUS_AGENT_PLIST}"
+  elif [[ "${OSTYPE}" == linux* ]]; then
+    echo "  VPN status timer: ${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.timer"
+  fi
   echo ""
   echo "Configuration priority order:"
   echo "  1. User override: ${CONFIG_DIR}/compose.yml"
@@ -496,7 +561,12 @@ open_url() {
 # dispatch, so this stays a function and not a top-level case.
 needs_prerequisites() {
   case "${1}" in
-  help | version | completion | install-completion | self-update | list-certs | tailscale-status) return 1 ;;
+  help | version | completion | install-completion | self-update | list-certs | tailscale-status | show-config) return 1 ;;
+  peers)
+    case "${2:-status}" in
+      write-status | status | help | -h | --help | disable) return 1 ;;
+    esac
+    ;;
   certs)
     case "${2:-list}" in
     list | describe | help | -h | --help) return 1 ;;
@@ -506,7 +576,7 @@ needs_prerequisites() {
   return 0
 }
 
-if needs_prerequisites "$@" && ! check_prerequisites; then
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]] && needs_prerequisites "$@" && ! check_prerequisites; then
   exit 1
 fi
 
@@ -520,7 +590,7 @@ adopt_running_stacks() {
     log_info "Recorded the monitoring stack, which was already running"
   fi
 
-  if [[ "${TAILSCALE_ENABLED}" != "true" ]] && [[ -z "${HTTP_PROXY_TAILSCALE_ENABLED:-}" ]] && is_running tailscale_peers; then
+  if [[ "${TAILSCALE_ENABLED}" != "true" ]] && [[ -z "${TAILSCALE_OVERRIDE}" && "${NETBIRD_ENABLED}" != "true" ]] && ! stack_saved tailscale && is_running tailscale_peers; then
     record_stack tailscale
     TAILSCALE_ENABLED=true
     TAILSCALE_ENABLED_ORIGIN="${OPTIONAL_STACKS_FILE}"
@@ -544,11 +614,9 @@ show_usage() {
   echo "Lifecycle Commands:"
   echo "  start                Start HTTP proxy (basic stack)"
   echo "  start-with-metrics   Start HTTP proxy with monitoring stack"
-  echo "  start-with-tailscale Start HTTP proxy with tailnet peer routing"
   echo "  status               Show HTTP proxy status"
   echo "  restart              Restart HTTP proxy"
   echo "  stop-metrics         Stop only monitoring services"
-  echo "  stop-tailscale       Stop only tailnet peer routing"
   echo "  clean                Stop all services and remove volumes"
   echo "  destroy              Completely remove all containers, volumes, networks and images"
   echo ""
@@ -558,12 +626,15 @@ show_usage() {
   echo "  prometheus           Open Prometheus"
   echo "  logs [service]       Show logs (optionally for specific service)"
   echo ""
-  echo "Tailnet Peer Routing:"
-  echo "  hosts                Show what this proxy serves, and from which directory"
-  echo "  tailscale-peers      Show the peers found on the last discovery cycle"
-  echo "                       (--refresh runs a cycle first, --json for the machine-readable form)"
-  echo "  tailscale-status     Write the tailnet status document peer discovery reads"
-  echo "                       (needed where the daemon exposes no socket, such as macOS)"
+  echo "Peer Routing:"
+  show_peers_commands
+  echo "  hosts                            Show what this proxy serves and from which directory"
+  echo ""
+  echo "Compatibility:"
+  echo "  start-with-tailscale  Old name for peers enable tailscale followed by start"
+  echo "  stop-tailscale        Old name for peers disable tailscale"
+  echo "  tailscale-peers       Old name for peers status --all (with --refresh, run peers refresh first)"
+  echo "  tailscale-status      Old name for the Tailscale status writer used by peers refresh"
   echo ""
   echo "Configuration & Setup:"
   echo "  show-config          Show current configuration and file locations"
@@ -612,7 +683,7 @@ show_detailed_help() {
   echo "  • Only machines belonging to your Tailscale account are used, always"
   echo "  • A hostname served locally is answered locally and never forwarded"
   echo "  • Enabling it makes local containers reachable from your other devices"
-  echo "  • macOS: run '''${0} tailscale-status''' on a schedule to keep discovery current"
+  echo "  • Peer status refresh runs in a launchd agent on macOS or a systemd user timer on Linux."
   echo ""
   echo "System DNS Integration:"
   echo "  The 'configure-dns' command sets up automatic domain resolution:"
@@ -674,16 +745,15 @@ open_prometheus() {
 # Creates the state directory, owner only.
 ensure_state_dir() {
   if [[ ! -d "${STATE_DIR}" ]]; then
-    mkdir -p "${STATE_DIR}"
-    chmod 700 "${STATE_DIR}"
-    return 0
+    mkdir -p "${STATE_DIR}" && chmod 700 "${STATE_DIR}"
+    return $?
   fi
 
   if [[ ! -O "${STATE_DIR}" || ! -w "${STATE_DIR}" ]]; then
     log_error "${STATE_DIR} is not owned by $(id -un), so this command cannot use it"
     log_info "Docker creates it as root when the containers start before the CLI does"
     log_info "Take it back with: sudo chown -R \"\$(id -un)\" ${STATE_DIR}"
-    exit 1
+    return 1
   fi
 
   chmod 700 "${STATE_DIR}"
@@ -748,15 +818,16 @@ install_status_agent() {
   tolerance="$(duration_seconds "${HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE:-10m}")"
   interval="$(status_refresh_interval)"
 
-  if [[ "${tolerance}" -lt 120 ]]; then
+  if [[ "${NETBIRD_ENABLED}" != "true" && "${tolerance}" -lt 120 ]]; then
     log_warning "HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE is ${tolerance}s, which no refresh interval can keep up with"
     log_info "Raise it to at least 2m, or refresh the document yourself"
     return 0
   fi
 
-  if ! (PATH="${STATUS_AGENT_PATH}"; resolve_tailscale_client >/dev/null); then
+  if [[ "${NETBIRD_ENABLED}" == "true" ]]; then
+    interval=30
+  elif ! (PATH="${STATUS_AGENT_PATH}"; resolve_tailscale_client >/dev/null); then
     log_warning "Not installing the status refresh: the Tailscale client was not found"
-    log_info "Looked in ${STATUS_AGENT_PATH} and in /Applications/Tailscale.app/Contents/MacOS/Tailscale"
     return 0
   fi
 
@@ -765,7 +836,7 @@ install_status_agent() {
   : >"${TAILSCALE_STATUS_LOG}"
 
   local program log agent_path
-  program="$(xml_escape "${SCRIPT_DIR}/$(basename "${SOURCE}")")"
+  program="$(xml_escape "${SCRIPT_PATH}")"
   log="$(xml_escape "${TAILSCALE_STATUS_LOG}")"
 
   agent_path="$(xml_escape "${STATUS_AGENT_PATH}")"
@@ -780,7 +851,8 @@ install_status_agent() {
   <key>ProgramArguments</key>
   <array>
     <string>${program}</string>
-    <string>tailscale-status</string>
+    <string>peers</string>
+    <string>write-status</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -809,7 +881,7 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "${STATUS_AGENT_PLIST}" >/dev/null 2>&1 || true
 
   if ! status_agent_loaded; then
-    log_warning "Could not load ${STATUS_AGENT_LABEL}; run it yourself with ${0} tailscale-status"
+    log_warning "Could not load ${STATUS_AGENT_LABEL}; run it yourself with ${0} peers refresh"
     return 0
   fi
 
@@ -817,7 +889,7 @@ EOF
 }
 
 # Removes the launchd agent.
-remove_status_agent() {
+remove_launchd_status_agent() {
   [[ -f "${STATUS_AGENT_PLIST}" ]] || return 0
 
   launchctl bootout "gui/$(id -u)/${STATUS_AGENT_LABEL}" >/dev/null 2>&1 || true
@@ -838,70 +910,9 @@ remove_status_agent() {
   log_info "Status refresh removed"
 }
 
-# Runs a discovery cycle now instead of waiting for the next one.
-tailscale_refresh_peers() {
-  if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
-    log_warning "Tailnet peer routing is disabled, so there is no cycle to run"
-    echo "   Enable it with: ${0} start-with-tailscale" >&2
-    return 1
-  fi
-
-  if ! is_running tailscale_peers; then
-    log_warning "Tailnet peer routing is enabled but its service is not running"
-    echo "   Start it with: ${0} start-with-tailscale" >&2
-    echo "   Or stop expecting it with: ${0} stop-tailscale" >&2
-    return 1
-  fi
-
-  resolve_tailscale_source
-
-  # A cycle against a stale document misses a machine that came online since it was written.
-  if [[ "${TAILSCALE_SOURCE}" == "file" ]] && ! write_tailscale_status; then
-    log_error "Not forcing a cycle: the tailnet status document could not be refreshed"
-    return 1
-  fi
-
-  local before timeout
-  before="$(cat "${TAILSCALE_COMPLETED_FILE}" 2>/dev/null)"
-  timeout="$(duration_seconds "${HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT:-30s}")"
-
-  if ! dc_tailscale kill -s SIGHUP tailscale_peers >/dev/null 2>&1; then
-    log_error "Could not signal the peer discovery service"
-    echo "   Check it with: ${0} logs tailscale_peers" >&2
-    return 1
-  fi
-
-  local waited current
-  for ((waited = 0; waited < timeout; waited++)); do
-    # The service writes this file last, so the report beside it is already the new one.
-    current="$(cat "${TAILSCALE_COMPLETED_FILE}" 2>/dev/null)"
-    if [[ -n "${current}" && "${current}" != "${before}" ]]; then
-      # A cycle finishing between these two reads only substitutes a newer one.
-      return 0
-    fi
-    sleep 1
-  done
-
-  log_error "The discovery cycle did not complete within ${timeout}s"
-  echo "   The last recorded cycle is unchanged, so this is not a fresh result." >&2
-  echo "   Check the service with: ${0} logs tailscale_peers" >&2
-  return 1
-}
-
-# Installs or removes the agent according to the platform and the source.
-apply_status_agent() {
-  [[ "${OSTYPE}" == darwin* ]] || return 0
-
-  if [[ "${TAILSCALE_ENABLED}" == "true" && "${TAILSCALE_SOURCE}" == "file" ]]; then
-    install_status_agent
-  else
-    remove_status_agent
-  fi
-}
-
 # Writes the tailnet status document the file source reads, through a rename.
 write_tailscale_status() {
-  local client temp
+  local client temp quiet="${1:-false}"
 
   if ! client="$(resolve_tailscale_client)"; then
     log_error "Tailscale command-line client not found"
@@ -909,18 +920,21 @@ write_tailscale_status() {
     return 1
   fi
 
-  ensure_state_dir
+  ensure_state_dir || return 1
 
-  temp="$(mktemp "${STATE_DIR}/tailscale-status.json.XXXXXX")"
-  if ! "${client}" status --json >"${temp}" 2>/dev/null; then
-    rm -f "${temp}"
+  temp="$(mktemp "${STATE_DIR}/tailscale-status.json.XXXXXX")" || return 1
+  if ! "${client}" status --json >"${temp}" 2>/dev/null || [[ ! -s "${temp}" ]]; then
+    rm -f "${temp}" "${TAILSCALE_STATUS_FILE}"
     log_error "Failed to read the tailnet status from ${client}"
     log_info "Check that Tailscale is running and connected"
     return 1
   fi
 
-  chmod 600 "${temp}"
-  mv "${temp}" "${TAILSCALE_STATUS_FILE}"
+  if ! chmod 600 "${temp}" || ! mv "${temp}" "${TAILSCALE_STATUS_FILE}"; then
+    rm -f "${temp}"
+    return 1
+  fi
+  [[ "${quiet}" == "true" ]] && return 0
   log_success "Tailnet status written to ${TAILSCALE_STATUS_FILE}"
   summarise_tailscale_status "${TAILSCALE_STATUS_FILE}"
 }
@@ -968,182 +982,329 @@ summarise_tailscale_status() {
   fi
 }
 
-# Writes the status document when the source is the host-written file.
-refresh_tailscale_status_if_needed() {
-  if [[ "${TAILSCALE_ENABLED}" != "true" || "${TAILSCALE_SOURCE}" != "file" ]]; then
-    return 0
+resolve_netbird_client() {
+  local bundled="/Applications/NetBird.app/Contents/MacOS/netbird"
+  if command -v netbird >/dev/null 2>&1; then
+    command -v netbird
+  elif [[ -x "$bundled" ]]; then
+    printf '%s\n' "$bundled"
+  else
+    return 1
   fi
-
-  log_info "Writing the tailnet status document for peer discovery..."
-  write_tailscale_status || log_warning "Peer discovery will report the status document as missing"
 }
 
-# Starts the proxy with peer routing on.
-start_with_tailscale() {
-    TAILSCALE_ENABLED=true
-    record_stack tailscale
-    apply_optional_stacks
-    ensure_state_dir
-    refresh_tailscale_status_if_needed
-    apply_status_agent
-    recreate_stack
+write_netbird_status() {
+  local client temp
+  if ! client="$(resolve_netbird_client)"; then
+    log_error "NetBird client not found. Install NetBird and run netbird up."
+    return 1
+  fi
+  ensure_state_dir || return 1
+  temp="$(mktemp "${STATE_DIR}/netbird-status.json.XXXXXX")" || return 1
+  if ! "${client}" status --json >"${temp}" 2>/dev/null || [[ ! -s "${temp}" ]]; then
+    rm -f "${temp}" "${NETBIRD_STATUS_FILE}"
+    log_error "NetBird did not return status. Start the NetBird client and run netbird up."
+    return 1
+  fi
+  if ! chmod 600 "${temp}" || ! mv "${temp}" "${NETBIRD_STATUS_FILE}"; then
+    rm -f "${temp}"
+    return 1
+  fi
 }
 
-# Stops peer routing alone and removes every forwarded hostname.
-stop_tailscale() {
-    log_info "Stopping tailnet peer routing..."
-    clear_stack tailscale
-    TAILSCALE_ENABLED=false
-    apply_status_agent
-    dc_tailscale stop tailscale_peers >/dev/null 2>&1 || true
-    dc_tailscale rm -f tailscale_peers >/dev/null 2>&1 || true
+# Write both installed clients so the service can detect conflicting VPN ranges.
+peers_write_status() {
+  if resolve_tailscale_client >/dev/null; then
+    write_tailscale_status true || log_warning "Tailscale status refresh failed"
+  elif [[ "${TAILSCALE_ENABLED}" == "true" ]]; then
+    rm -f "${TAILSCALE_STATUS_FILE}"
+    log_warning "Tailscale client missing. Install Tailscale and run tailscale up."
+  fi
+  if resolve_netbird_client >/dev/null; then
+    write_netbird_status || log_warning "NetBird status refresh failed"
+  elif [[ "${NETBIRD_ENABLED}" == "true" ]]; then
+    rm -f "${NETBIRD_STATUS_FILE}"
+    log_warning "NetBird client missing. Install NetBird and run netbird up."
+  fi
+}
 
-    if is_running http-proxy; then
-        dc_cmd exec -T traefik sh -c 'rm -f /traefik/dynamic/tailscale-peer-*.yaml' >/dev/null 2>&1 || true
+# Quotes strings for ExecStart and Environment, including systemd specifiers.
+systemd_quote() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//%/%%}"
+  printf '"%s"' "${value}"
+}
+
+install_status_timer() {
+  local program agent_path
+  program="$(systemd_quote "${SCRIPT_PATH}")"
+  agent_path="$(systemd_quote "PATH=${STATUS_AGENT_PATH}")"
+  mkdir -p "${STATUS_SYSTEMD_DIR}" || return 1
+  cat >"${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.service" <<EOF_SERVICE || return 1
+[Unit]
+Description=Write Spark HTTP Proxy VPN status
+
+[Service]
+Type=oneshot
+Environment=${agent_path}
+ExecStart=:${program} peers write-status
+EOF_SERVICE
+  cat >"${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.timer" <<EOF_TIMER || return 1
+[Unit]
+Description=Refresh Spark HTTP Proxy VPN status
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF_TIMER
+  systemctl --user daemon-reload && systemctl --user enable --now "${STATUS_SYSTEMD_UNIT}.timer"
+}
+
+remove_status_agent() {
+  if [[ "${OSTYPE}" == darwin* ]]; then
+    remove_launchd_status_agent
+  elif [[ -f "${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}.timer" ]]; then
+    if ! systemctl --user disable --now "${STATUS_SYSTEMD_UNIT}.timer"; then
+      log_warning "Could not stop the VPN status timer. Check systemctl --user status ${STATUS_SYSTEMD_UNIT}.timer."
+      return 0
     fi
-
-    log_success "Peer routing stopped, the proxy keeps serving its own containers"
-    log_info "No hostname is forwarded to another machine until it is started again"
+    rm -f "${STATUS_SYSTEMD_DIR}/${STATUS_SYSTEMD_UNIT}."{service,timer}
+    systemctl --user daemon-reload || log_warning "Could not reload the systemd user unit files."
+  fi
 }
 
-# Prints the report the service wrote for its most recent discovery cycle.
-show_tailscale_peers() {
-  local as_json="${1:-false}"
+apply_status_agent() {
+  if ! peers_enabled; then
+    remove_status_agent
+  elif [[ "${OSTYPE}" == darwin* ]]; then
+    install_status_agent
+  elif [[ "${OSTYPE}" == linux* ]]; then
+    if ! install_status_timer; then
+      log_warning "Could not install the VPN status timer. Check the systemd user session or run ${0} peers refresh."
+    fi
+  fi
+}
 
-  if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
-    log_warning "Tailnet peer routing is disabled"
-    echo ""
-    echo "Enable it with:"
-    echo "  ${0} start-with-tailscale"
-    echo ""
-    echo "On a platform whose Tailscale daemon exposes no socket, such as macOS, add:"
-    echo "  HTTP_PROXY_TAILSCALE_SOURCE=file"
+prepare_peer_routing() {
+  if peers_enabled; then
+    peers_write_status
+  fi
+  apply_status_agent
+}
+
+peers_login() {
+  write_netbird_status || return 1
+  dc_tailscale run --rm -it --no-deps --user "$(id -u):$(id -g)" \
+    tailscale_peers /usr/local/bin/peers login netbird
+}
+
+apply_peer_choice() {
+  resolve_peer_choices
+  resolve_tailscale_source
+  apply_optional_stacks
+  apply_status_agent
+  if ! is_running http-proxy 2>/dev/null; then
     return 0
   fi
+  if peers_enabled; then
+    dc_tailscale up -d --no-deps tailscale_peers
+  else
+    dc_tailscale stop tailscale_peers
+  fi
+}
 
+peers_enable() {
+  local network="$1"
+  if [[ "${network}" == "tailscale" ]]; then
+    write_tailscale_status true || return 1
+    if resolve_netbird_client >/dev/null; then
+      write_netbird_status || true
+    fi
+  else
+    write_netbird_status || return 1
+    if resolve_tailscale_client >/dev/null; then
+      write_tailscale_status true || true
+    fi
+  fi
+  dc_tailscale run --rm -T --no-deps --user "$(id -u):$(id -g)" \
+    tailscale_peers /usr/local/bin/peers check-status "${network}" || return 1
+  if [[ "${network}" == "netbird" && ! -f "${NETBIRD_SNAPSHOT_FILE}" ]]; then
+    peers_login || return 1
+  fi
+  record_stack "${network}" || return 1
+  apply_peer_choice || return 1
+  show_peer_choices
+}
+
+peers_disable() {
+  local network="$1"
+  record_stack "${network}" false || return 1
+  apply_peer_choice || return 1
+  show_peer_choices
+}
+
+# Wait for the acknowledgement written after the signalled cycle's report.
+wait_for_peer_refresh() (
+  local request current waited timeout
+  ensure_state_dir || return 1
+  request="$(mktemp "${STATE_DIR}/.peers-refresh-XXXXXX")" || return 1
+  trap 'rm -f -- "${request}"' EXIT
+  timeout="$(duration_seconds "${HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT:-30s}")"
+  if ! dc_tailscale kill -s SIGHUP tailscale_peers >/dev/null 2>&1; then
+    log_error "Could not signal peer discovery. Check ${0} logs tailscale_peers."
+    return 1
+  fi
+  for ((waited = 0; waited <= timeout; waited++)); do
+    current="$(cat "${request}" 2>/dev/null || true)"
+    if [[ "${current}" == "done" ]]; then
+      return 0
+    fi
+    [[ "${waited}" -lt "${timeout}" ]] && sleep 1
+  done
+  log_error "The discovery cycle did not complete within ${timeout}s. Check ${0} logs tailscale_peers."
+  return 1
+)
+
+peers_refresh() {
+  if ! peers_enabled; then
+    log_error "Peer routing is disabled. Run ${0} peers enable tailscale or ${0} peers enable netbird."
+    return 1
+  fi
   if ! is_running tailscale_peers; then
-    log_warning "Tailnet peer routing is enabled but its service is not running"
-    echo "   Start it with: ${0} start-with-tailscale"
-    echo "   Or stop expecting it with: ${0} stop-tailscale"
-    return 0
+    log_error "Peer discovery is stopped. Run ${0} start."
+    return 1
+  fi
+  peers_write_status
+  wait_for_peer_refresh
+}
+
+# Preserve the legacy command's strict Tailscale file refresh.
+tailscale_refresh_peers() {
+  if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
+    log_warning "Tailnet peer routing is disabled. Run ${0} start-with-tailscale."
+    return 1
+  fi
+  if ! is_running tailscale_peers; then
+    log_warning "Tailnet peer routing is not running. Run ${0} start-with-tailscale."
+    return 1
+  fi
+  if [[ "${TAILSCALE_SOURCE}" == "file" ]] && ! write_tailscale_status true; then
+    log_error "Not forcing a cycle: the tailnet status document could not be refreshed"
+    return 1
+  fi
+  if resolve_netbird_client >/dev/null; then
+    write_netbird_status || true
+  fi
+  wait_for_peer_refresh
+}
+
+show_peer_choices() {
+  printf '  Tailscale: %s (from %s)\n' "${TAILSCALE_ENABLED}" "${TAILSCALE_ENABLED_ORIGIN}"
+  printf '  NetBird: %s (from %s)\n' "${NETBIRD_ENABLED}" "${NETBIRD_ENABLED_ORIGIN}"
+}
+
+peers_status() {
+  local report="${TAILSCALE_RENDERED_FILE}" all=false json=false option
+  for option in "$@"; do
+    case "${option}" in
+      --all) all=true ;;
+      --json) json=true ;;
+      *) log_error "Usage: ${0} peers status [--all] [--json]"; return 1 ;;
+    esac
+  done
+  if [[ "${json}" == "true" ]]; then
+    report="${TAILSCALE_STATE_FILE}"
+    if [[ "${all}" == "false" && -r "${PEERS_CONTACTED_JSON}" ]]; then
+      report="${PEERS_CONTACTED_JSON}"
+    fi
+  elif [[ "${all}" == "true" && -r "${PEERS_ALL_FILE}" ]]; then
+    report="${PEERS_ALL_FILE}"
   fi
 
-  local report="${TAILSCALE_RENDERED_FILE}"
-  [[ "${as_json}" == "true" ]] && report="${TAILSCALE_STATE_FILE}"
-
-  if [[ ! -f "${report}" ]]; then
-    log_warning "No discovery cycle has been recorded yet"
-    echo "  Expected: ${report}"
-    if ! is_running http-proxy; then
-      echo "  The proxy is not running. Start it with: ${0} start"
+  if ! is_running http-proxy 2>/dev/null || ! is_running tailscale_peers 2>/dev/null; then
+    log_warning "Peer discovery is stopped. Run ${0} start to refresh the recorded status."
+    show_peer_choices >&2
+  elif [[ -r "${report}" && -n "$(find "${report}" -mmin +1 2>/dev/null)" ]]; then
+    log_warning "The peer report is more than a minute old. Run ${0} peers refresh."
+  fi
+  if [[ ! -r "${report}" ]]; then
+    log_warning "No discovery cycle has been recorded."
+    if [[ "${json}" == "true" ]]; then
+      printf '{}\n'
     else
-      echo "  Peer discovery writes it once per cycle; give it a moment and try again."
+      show_peer_choices
     fi
     return 0
   fi
-
-  if ! is_running http-proxy; then
-    log_warning "The proxy is not running, so this is the last recorded cycle and not the current state"
-    echo ""
-  elif [[ -n "$(find "${report}" -mmin +1 2>/dev/null)" ]]; then
-    # The proxy is up and discovery has not written in a while.
-    log_warning "This report is more than a minute old, so discovery may have stopped"
-    echo "   Check the service with: ${0} logs tailscale_peers"
-    [[ -s "${TAILSCALE_STATUS_LOG}" ]] && echo "   The status refresh reported errors in ${TAILSCALE_STATUS_LOG}"
-    echo ""
-  fi
-
   cat "${report}"
 }
 
-# Prints one summary line for the status command.
-show_tailscale_summary() {
-  if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
-    return 0
+show_peers_summary() {
+  if ! peers_enabled; then
+    echo "Peer routing is disabled. Run ${0} peers enable tailscale or ${0} peers enable netbird."
+  elif [[ -s "${PEERS_BRIEF_FILE}" ]]; then
+    cat "${PEERS_BRIEF_FILE}"
+  else
+    echo "Peer routing is enabled. Run ${0} peers status for the last report."
   fi
+}
 
-  echo ""
-  if [[ ! -f "${TAILSCALE_SUMMARY_FILE}" ]]; then
-    # Not log_warning: status is one report, and this is a state of the system
-    # rather than a diagnostic about the CLI, so it belongs on stdout.
-    echo "⚠️  Tailnet peer routing is enabled, but there is no usable discovery record"
-    echo "   💡 Detail: ${0} tailscale-peers"
-    return 0
-  fi
+show_peers_commands() {
+  echo "  peers                            Show the last peer discovery report"
+  echo "  peers status [--all] [--json]    Show discovery results, with all peers or JSON on request"
+  echo "  peers enable tailscale|netbird   Validate and enable routing for a VPN"
+  echo "  peers disable tailscale|netbird  Disable routing for a VPN"
+  echo "  peers login netbird              Sign in to save your NetBird devices"
+  echo "  peers refresh                    Refresh VPN status and wait for discovery"
+}
 
-  local summary state counts seen probed extra
-  # One snapshot: the writer replaces this file by rename, so reading it more
-  # than once can pair one cycle's counts with another cycle's machines. And
-  # read returns non-zero at end of file, which under errexit would otherwise
-  # end the whole command on an empty or truncated record.
-  if ! summary="$(cat -- "${TAILSCALE_SUMMARY_FILE}")" ||
-    ! { read -r state && read -r counts; } <<<"${summary}"; then
-    echo "⚠️  Tailnet peer routing is enabled, but there is no usable discovery record"
-    echo "   💡 Detail: ${0} tailscale-peers"
-    return 0
-  fi
-  read -r seen probed extra <<<"${counts}"
+peers_usage() {
+  printf 'Usage: %s peers [command] [options]\n' "${0}"
+  show_peers_commands
+}
 
-  # A shape this CLI does not know is not a summary: read leaves the missing
-  # fields empty rather than failing, so the counts would shift a column.
-  if [[ "${state}" != "ok" && "${state}" != "aborted" ]] || [[ -n "${extra}" ]] ||
-    ! [[ "${seen}" =~ ^(0|[1-9][0-9]*)$ && "${probed}" =~ ^(0|[1-9][0-9]*)$ ]]; then
-    echo "⚠️  Tailnet peer routing is enabled, but there is no usable discovery record"
-    echo "   💡 Detail: ${0} tailscale-peers"
-    return 0
-  fi
-
-  if [[ "${state}" == "aborted" ]]; then
-    echo "⚠️  Tailnet peer routing: the last cycle could not read the local routing table"
-    echo "   The routes from the previous cycle are still in place, and this clears within seconds of a restart."
-    echo "   💡 Detail: ${0} tailscale-peers"
-    return 0
-  fi
-
-  # How many machines forward, and how many hostnames they carry, is the rows
-  # counted. The record does not state it twice, so it cannot disagree.
-  local forwarding=0 hostnames=0 commas name hosts trailing
-  while IFS=$'\t' read -r name hosts trailing; do
-    [[ -z "${name}" ]] && continue
-    # A row is a name, one tab, and its hostnames. Anything else would have
-    # counted a machine or a hostname the service never wrote.
-    if [[ -z "${hosts}" || -n "${trailing}" ]]; then
-      echo "⚠️  Tailnet peer routing is enabled, but there is no usable discovery record"
-      echo "   💡 Detail: ${0} tailscale-peers"
-      return 0
-    fi
-    forwarding=$((forwarding + 1))
-    commas="${hosts//[^,]/}"
-    hostnames=$((hostnames + ${#commas} + 1))
-  done < <(tail -n +3 <<<"${summary}")
-
-  if [[ "${forwarding}" == "0" ]]; then
-    # Says nothing about the machines that were never contacted.
-    log_success "Tailnet peer routing: nothing forwarded, $(count_noun "${seen:-0}" machine) seen and ${probed:-0} probed, none of which runs this proxy"
-    echo "   💡 Detail: ${0} tailscale-peers"
-    return 0
-  fi
-
-  log_success "Tailnet peer routing: $(count_noun "${forwarding}" machine) forwarding $(count_noun "${hostnames}" hostname)"
-  # The column is sized from the names present: the longest on a real tailnet
-  # is longer than any width chosen in advance.
-  local name hosts width=0 example=""
-  while IFS=$'\t' read -r name _; do
-    [[ "${#name}" -gt "${width}" ]] && width="${#name}"
-  done < <(tail -n +3 <<<"${summary}")
-
-  while IFS=$'\t' read -r name hosts; do
-    [[ -z "${name}" ]] && continue
-    printf "     %-${width}s  %s\n" "${name}" "${hosts//,/, }"
-    [[ -z "${example}" ]] && example="${hosts%%,*}"
-  done < <(tail -n +3 <<<"${summary}")
-
-  # TLS terminates here, so each of these needs a certificate on this machine.
-  # Whether one exists is not checked. The example is a hostname listed just
-  # above, so the command works when it is copied.
-  echo "   Over HTTPS each needs a certificate here, for example:"
-  echo "     ${0} certs generate '${example}'"
-  echo "   💡 Detail: ${0} tailscale-peers"
+peers_command() {
+  local action="${1:-status}" network="${2:-}"
+  case "${action}" in
+    enable|disable)
+      if [[ "$#" -ne 2 || ( "${network}" != "tailscale" && "${network}" != "netbird" ) ]]; then
+        peers_usage >&2
+        return 1
+      fi
+      if [[ "${action}" == "enable" ]]; then
+        peers_enable "${network}"
+      else
+        peers_disable "${network}"
+      fi
+      ;;
+    login)
+      if [[ "$#" -ne 2 || "${network}" != "netbird" ]]; then
+        peers_usage >&2
+        return 1
+      fi
+      peers_login
+      ;;
+    refresh|write-status)
+      if [[ "$#" -ne 1 ]]; then
+        peers_usage >&2
+        return 1
+      fi
+      if [[ "${action}" == "refresh" ]]; then
+        peers_refresh
+      else
+        peers_write_status
+      fi
+      ;;
+    status) peers_status "${@:2}" ;;
+    help|-h|--help) peers_usage ;;
+    *) peers_usage >&2; return 1 ;;
+  esac
 }
 
 # Renders a count with its noun, singular or plural.
@@ -1174,6 +1335,7 @@ self_test_http_probe() {
   local code=""
 
   for _ in $(seq 1 15); do
+    # shellcheck disable=SC2086
     code="$(curl ${extra} -s -o /dev/null -w '%{http_code}' \
       --resolve "${host}:${port}:127.0.0.1" --max-time 5 \
       "${scheme}://${host}${path}" 2>/dev/null || true)"
@@ -1205,6 +1367,7 @@ self_test_body_probe() {
     # -L because a backend serving a directory answers the bare path with a
     # redirect to the trailing-slash form, and that redirect page looks the
     # same whichever container produced it.
+    # shellcheck disable=SC2086
     body="$(curl ${extra} -s -L \
       --resolve "${host}:${port}:127.0.0.1" --max-time 5 \
       "${scheme}://${host}${path}" 2>/dev/null || true)"
@@ -1527,7 +1690,14 @@ show_version() {
 }
 
 # Runs once the Docker helpers exist and only where Docker answers.
-if docker info >/dev/null 2>&1; then
+should_adopt_running_stacks() {
+  case "${1:-}" in
+    start|restart|start-with-metrics|upgrade|tailscale-peers) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]] && should_adopt_running_stacks "$@" && docker info >/dev/null 2>&1; then
   adopt_running_stacks
 fi
 
@@ -1573,11 +1743,25 @@ tailscale-peers)
   if [[ "${peers_refresh}" == "true" ]]; then
     tailscale_refresh_peers || exit 1
   fi
-  show_tailscale_peers "${peers_json}"
+  log_info "Use ${0} peers status" >&2
+  if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
+    log_warning "Tailnet peer routing is disabled. Run ${0} start-with-tailscale."
+    exit 0
+  fi
+  if [[ "${peers_json}" == "true" ]]; then
+    peers_status --all --json
+  else
+    peers_status --all
+  fi
   exit 0
   ;;
 tailscale-status)
+  log_info "Use ${0} peers refresh to refresh a running proxy" >&2
   write_tailscale_status
+  exit $?
+  ;;
+peers)
+  peers_command "${@:2}"
   exit $?
   ;;
 self-test)
@@ -1610,22 +1794,21 @@ status)
       echo "   💡 Start them with: ${0} start-with-metrics"
     fi
 
-    if [[ "${TAILSCALE_ENABLED}" == "true" ]]; then
-      show_tailscale_summary
-    else
-      echo ""
-      log_warning "Tailnet peer routing is not running"
-      echo "   💡 Start with: ${0} start-with-tailscale"
-    fi
+    show_peers_summary
   else
     log_warning "HTTP Proxy is not running"
     echo "   🚀 Start with: ${0} start"
+    if peers_enabled; then
+      echo "Peer routing: proxy stopped. Run ${0} peers status for the last report."
+    else
+      show_peers_summary
+    fi
   fi
   ;;
 start)
   log_info "Starting HTTP Proxy (basic stack)..."
   ensure_state_dir
-  refresh_tailscale_status_if_needed
+  prepare_peer_routing
   recreate_stack
   echo ""
   log_success "HTTP Proxy running"
@@ -1638,20 +1821,28 @@ start)
   ;;
 restart)
   ensure_state_dir
-  refresh_tailscale_status_if_needed
+  prepare_peer_routing
   if ! is_running http-proxy; then
     log_info "HTTP Proxy is not running, starting it..."
     recreate_stack
     log_success "HTTP Proxy started"
   else
     log_info "Restarting HTTP Proxy..."
+    dc_cmd up -d --remove-orphans
+    if ! peers_enabled; then
+      dc_tailscale stop tailscale_peers
+    fi
     dc_cmd restart
     log_success "HTTP Proxy restarted"
   fi
   ;;
 start-with-tailscale)
   log_info "Starting HTTP Proxy with tailnet peer routing..."
-  start_with_tailscale
+  log_info "Use ${0} peers enable tailscale followed by ${0} start" >&2
+  peers_enable tailscale
+  ensure_state_dir
+  prepare_peer_routing
+  recreate_stack
   echo ""
   log_success "HTTP Proxy running with peer routing"
   dashboard_port=$(get_service_port traefik 8080)
@@ -1662,7 +1853,8 @@ start-with-tailscale)
   configure_system_dns
   ;;
 stop-tailscale)
-  stop_tailscale
+  log_info "Use ${0} peers disable tailscale" >&2
+  peers_disable tailscale
   ;;
 start-with-metrics)
   log_info "Starting HTTP Proxy with monitoring..."
@@ -1670,7 +1862,7 @@ start-with-metrics)
   METRICS_ENABLED=true
   apply_optional_stacks
   ensure_state_dir
-  refresh_tailscale_status_if_needed
+  prepare_peer_routing
   recreate_stack
   echo ""
   log_success "HTTP Proxy + Monitoring running"
