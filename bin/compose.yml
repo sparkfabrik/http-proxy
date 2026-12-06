@@ -78,6 +78,7 @@ services:
     command: ["/usr/local/bin/peers", "serve"]
     environment:
       - HTTP_PROXY_HOST_UID=${HTTP_PROXY_HOST_UID:-}
+      - HTTP_PROXY_HOST_STATE_DIR=${HOME}/.local/spark/http-proxy/state
       - HTTP_PROXY_HOST_GID=${HTTP_PROXY_HOST_GID:-}
       - HTTP_PROXY_NETBIRD_ENABLED=${HTTP_PROXY_NETBIRD_ENABLED:-false}
       - HTTP_PROXY_NETBIRD_STATUS_MAX_AGE=${HTTP_PROXY_NETBIRD_STATUS_MAX_AGE:-10m}

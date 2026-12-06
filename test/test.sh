@@ -2568,72 +2568,157 @@ test_suggested_commands_are_pasteable() {
 }
 
 test_status_summary() (
-    local home defs work
+    local home defs work script
     work="$(mktemp -d)"
     trap 'rm -rf "${work}"' EXIT
     home="${work}/home"
     defs="${work}/definitions"
+    script="${work}/sproxy"
     mkdir -p "${home}"
     ln -s "$(pwd)/bin/lib" "${work}/lib"
+    cp bin/spark-http-proxy "${script}"
     sed '/^case "$1" in/,$d' bin/spark-http-proxy >"${defs}"
-    export HOME="${home}" HTTP_PROXY_NETBIRD_ENABLED=true
+    export HOME="${home}" HTTP_PROXY_NETBIRD_ENABLED=true HTTP_PROXY_TAILSCALE_ENABLED=true
     export HTTP_PROXY_TAILSCALE_SOCKET="${work}/absent.sock"
     # shellcheck source=/dev/null
     . "${defs}"
-    if [[ "$(show_peers_summary)" != *"last report"* ]]; then
-        error "missing report did not explain where to check peer status"
-        return 1
-    fi
     ensure_state_dir
-    is_running() { return 0; }
-    cat >"${PEERS_BRIEF_FILE}" <<'REPORT'
-Peer routing: 1 machine forwarding 2 hostnames.
-  desktop  app.loc, api.loc
-  Over HTTPS each needs a certificate here, for example:
+
+    docker() {
+        case " $* " in
+            *" ps --status running --services "*)
+                printf '%s' "${STATUS_FIXTURE_SERVICES:-}"
+                ;;
+            *" ps "*) printf '%s\n' 'CONTAINER TABLE http-proxy tailscale_peers' ;;
+            *" port traefik 8080 "*) printf '%s\n' '0.0.0.0:30000' ;;
+            *" inspect "*) printf '%s\n' 'cdf69278a9c2c1270b526a534e1cdd7cd9bad5de' ;;
+            *) return 1 ;;
+        esac
+    }
+    export -f docker
+    export STATUS_FIXTURE_SERVICES=$'traefik\ndns\ntailscale_peers'
+
+    cat >"${PEERS_STATUS_FILE}" <<'REPORT'
+Tailscale    ● 2 hostnames from desktop
+NetBird      ● 1 device runs the proxy · no hostnames shared with you
+             HTTPS needs a certificate here · {{cli}} certs generate 'app.loc'
+REPORT
+    cat >"${PEERS_STATUS_FILE}-historical" <<'REPORT'
+Tailscale    ○ 2 hostnames from desktop · not current
+NetBird      ○ 1 device runs the proxy · no hostnames shared with you · not current
+             HTTPS needs a certificate here · {{cli}} certs generate 'app.loc'
+REPORT
+    cat >"${TAILSCALE_RENDERED_FILE}" <<'REPORT'
+  desktop  100.64.0.2  ✓ forwarding  app.loc, api.loc
     spark-http-proxy certs generate 'app.loc'
 REPORT
-    cp "${PEERS_BRIEF_FILE}" "${TAILSCALE_RENDERED_FILE}"
-    local summary detail command
-    summary="$(show_peers_summary)"
-    detail="$(peers_status)"
-    if [[ "${summary}" != "$(cat "${PEERS_BRIEF_FILE}")" ||
-        "${summary}" != *"desktop  app.loc, api.loc"* || "${detail}" != *"desktop  app.loc, api.loc"* ]]; then
-        error "status did not print the service-rendered forwarding machines and hostnames"
+    printf '\033[32mTerminal detail\033[0m\n' >"${PEERS_COLOR_FILE}"
+    printf 'Tailscale    \033[32m●\033[0m 2 hostnames from desktop\n' >"${PEERS_STATUS_FILE}-color"
+    printf 'All peers\n' >"${PEERS_ALL_FILE}"
+    printf '{"view":"contacted"}\n' >"${PEERS_CONTACTED_JSON}"
+
+    local running stopped problem detail command verbose help completion
+    running="$(bash "${script}" status)"
+    stopped="$(STATUS_FIXTURE_SERVICES= bash "${script}" status)"
+    verbose="$(bash "${script}" status --verbose)"
+    detail="$(bash "${script}" peers status)"
+    if [[ "${running}" != *"HTTP proxy   ● running · images cdf6927 · dashboard http://localhost:30000"* ||
+        "${running}" != *"DNS          ● *.loc → 127.0.0.1"* ||
+        "${running}" != *"Monitoring   ○ off · start with: sproxy start-with-metrics"* ||
+        "${running}" != *"Tailscale    ● 2 hostnames from desktop"* ||
+        "${running}" != *"NetBird      ● 1 device runs the proxy · no hostnames shared with you"* ||
+        "${running}" != *"             details: sproxy peers"* ||
+        "${running}" == *"CONTAINER TABLE"* || "${running}" == *"not current"* ||
+        "${verbose}" != "${running}"*$'\n\nCONTAINER TABLE'* ]]; then
+        error "running or verbose status did not show the expected layout"
         return 1
     fi
-    command="$(printf '%s\n' "${summary}" | sed -n 's/^ *\(spark-http-proxy certs generate .*\)$/\1/p')"
-    if [[ "${command}" != "spark-http-proxy certs generate 'app.loc'" || "${detail}" != *"${command}"* ]]; then
-        error "a status view is missing the certificate command for a forwarded hostname"
-        return 1
-    fi
-    if ! bash -c 'spark-http-proxy() { [[ "$#" -eq 3 && "$*" == "certs generate app.loc" ]]; }; '"${command}"; then
-        error "the certificate example is not pasteable"
+    if [[ "${stopped}" != *"HTTP proxy   ○ stopped · start with: sproxy start"* ||
+        "${stopped}" != *"DNS          ○ stopped · *.loc → 127.0.0.1"* ||
+        "${stopped}" != *"Tailscale    ○ 2 hostnames from desktop · not current"* ||
+        "${stopped}" != *"NetBird      ○ 1 device runs the proxy · no hostnames shared with you · not current"* ]]; then
+        error "stopped status did not mark historical peer rows"
         return 1
     fi
 
-    printf '%s\n' 'Peer routing: nothing forwarded.' >"${PEERS_BRIEF_FILE}"
-    if [[ "$(show_peers_summary)" != "Peer routing: nothing forwarded." ]]; then
-        error "status did not report that nothing was forwarded"
+    command="$(printf '%s\n' "${running}" | sed -n 's/^.* · \(sproxy certs generate .*\)$/\1/p')"
+    if [[ "${command}" != "sproxy certs generate 'app.loc'" || "${detail}" != *"spark-http-proxy certs generate 'app.loc'"* ]] ||
+        ! bash -c 'sproxy() { [[ "$#" -eq 3 && "$*" == "certs generate app.loc" ]]; }; '"${command}"; then
+        error "a status view is missing the pasteable certificate command"
         return 1
     fi
-    local help compatibility completion alias
-    help="$(show_usage)"
+
+    printf 'Tailscale    ✗ status unavailable · Run {{cli}} peers refresh.\nNetBird      ○ disabled\n' >"${PEERS_STATUS_FILE}"
+    problem="$(STATUS_FIXTURE_SERVICES=$'traefik\ntailscale_peers' HTTP_PROXY_METRICS_ENABLED=true \
+        HTTP_PROXY_DNS_TLDS='loc, .dev' HTTP_PROXY_DNS_TARGET_IP=127.0.0.2 bash "${script}" status)"
+    if [[ "${problem}" != *"DNS          ✗ not running · *.loc, *.dev → 127.0.0.2 · restart with: sproxy restart"* ||
+        "${problem}" != *"Monitoring   ✗ services missing · start with: sproxy start-with-metrics"* ||
+        "${problem}" != *"Tailscale    ✗ status unavailable · Run sproxy peers refresh."* ]]; then
+        error "status did not report service problems with fixes"
+        return 1
+    fi
+
+    if ! python3 - "${script}" <<'PY_TTY'
+import os
+import pty
+import subprocess
+import sys
+
+def run(command, no_color):
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    if no_color:
+        env["NO_COLOR"] = ""
+    master, slave = pty.openpty()
+    try:
+        subprocess.run(["bash", sys.argv[1], *command], stdout=slave, env=env, check=True)
+        return os.read(master, 8192)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+colored = run(["status"], False)
+assert b"HTTP proxy   \x1b[32m" in colored
+assert b"Tailscale    \x1b[32m" in colored
+assert b"\x1b" not in run(["status"], True)
+assert b"\x1b[32mTerminal detail" in run(["peers", "status"], False)
+assert b"\x1b" not in run(["peers", "status"], True)
+assert run(["peers", "status", "--all"], False).strip() == b"All peers"
+assert run(["peers", "status", "--json"], False).strip() == b'{"view":"contacted"}'
+PY_TTY
+    then
+        error "terminal reports did not honor NO_COLOR, --all or --json"
+        return 1
+    fi
+
+    help="$(bash "${script}" help)"
+    completion="$(bash "${script}" completion)"
+    local compatibility alias
     compatibility="$(sed -n '/^Compatibility:$/,/^$/p' <<<"${help}")"
-    completion="$(generate_completion)"
     for alias in start-with-tailscale stop-tailscale tailscale-peers tailscale-status; do
         if ! grep -Eq "^  ${alias} +Old name for .*peers" <<<"${compatibility}" ||
-            [[ "${completion}" != *"${alias}"* ]]; then
-            error "help or completion lost the compatibility command ${alias}"
+            grep -E '^ *commands=' <<<"${completion}" | grep -qw -- "${alias}"; then
+            error "help lost the compatibility command ${alias}, or completion still offers it"
             return 1
         fi
     done
     if ! grep -Eq '^  peers status .*  +Show discovery results' <<<"${help}" ||
-        ! grep -Eq '^  peers login .*  +Sign in' <<<"$(peers_usage)"; then
-        error "peer commands lack descriptions in help"
+        ! grep -Eq '^  peers login .*  +Sign in' <<<"$(peers_usage)" ||
+        [[ "${help}" != *"status [--verbose]"* ]]; then
+        error "status or peer commands lack descriptions in help"
         return 1
     fi
-    success "status prints forwarding machines, a pasteable certificate command, and the empty state"
-
+    if ! (
+        eval "${completion}"
+        COMP_WORDS=(sproxy status --v)
+        COMP_CWORD=2
+        _sproxy_completion
+        [[ "${COMPREPLY[*]}" == "--verbose" ]]
+    ); then
+        error "status --verbose is missing from completion"
+        return 1
+    fi
+    success "status shows running, stopped and failed services, peer forwarding, terminal colour and verbose output"
 )
 
 test_refresh_peers() {
@@ -2723,7 +2808,7 @@ STATE
     # Peer routing switched off is a choice, not a failure.
     out="$(run_refresh 3 false)"
     total=$((total + 1))
-    if echo "${out}" | grep -qi "disabled" && echo "${out}" | grep -q "start-with-tailscale" &&
+    if echo "${out}" | grep -qi "disabled" && echo "${out}" | grep -q "peers enable tailscale" &&
         ! echo "${out}" | grep -q "exit=0"; then
         success "peer routing disabled is reported, with how to enable it, and does not claim success"
         passed=$((passed + 1))

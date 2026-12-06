@@ -60,19 +60,46 @@ func runService(t *testing.T, d *discovery, hup chan os.Signal) *sync.WaitGroup 
 	return &wg
 }
 
-func TestASignalRunsACycleWithoutWaitingForTheInterval(t *testing.T) {
-	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
-	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
+func TestASignalRunsACycleAndResetsPeerBackoff(t *testing.T) {
+	const interval = time.Minute
+	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: interval}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{"http://http-proxy:8080": nil}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
+	for _, id := range []string{"nodekey:01", "nodekey:02"} {
+		d.states[id] = &probeState{failures: 6, status: statusUnreachable, nextAttempt: time.Now().Add(40 * time.Minute)}
+	}
 
 	hup := make(chan os.Signal, 1)
 	runService(t, d, hup)
-	first := cycleTime(t, d.config.StateFile)
-
+	read := func() Report {
+		t.Helper()
+		data, err := os.ReadFile(cfg.StateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report Report
+		if err := json.Unmarshal(data, &report); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	first := read()
+	for _, name := range []string{"machine-b", "machine-c"} {
+		if peer := networkPeer(t, first.Networks[0], name); peer.Contacted {
+			t.Fatalf("ordinary cycle ignored back-off for %s", name)
+		}
+	}
 	hup <- syscall.SIGHUP
 
-	if _, ran := awaitCycleAfter(t, d.config.StateFile, first, 2*time.Second); !ran {
+	if _, ran := awaitCycleAfter(t, d.config.StateFile, first.UpdatedAt, 2*time.Second); !ran {
 		t.Fatal("a signal did not run a cycle: the loop waited for its interval")
+	}
+	forced := read()
+	for _, name := range []string{"machine-b", "machine-c"} {
+		peer := networkPeer(t, forced.Networks[0], name)
+		if wait := peer.RetryAt.Sub(forced.UpdatedAt); !peer.Contacted || wait < interval || wait >= 2*interval {
+			t.Errorf("%s did not restart its back-off on the forced cycle: contacted=%t, next retry in %s", name, peer.Contacted, wait)
+		}
 	}
 }
 
@@ -112,7 +139,7 @@ func TestTheCompletedFileHoldsTheTimestampAndNothingElse(t *testing.T) {
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
 
 	written := time.Now().UTC()
-	if err := d.writeReport(&Report{UpdatedAt: written, Source: "socket"}); err != nil {
+	if err := d.writeReport(&Report{UpdatedAt: written, Source: "socket", Networks: d.newReport().Networks}); err != nil {
 		t.Fatalf("writing the report: %v", err)
 	}
 
@@ -122,6 +149,17 @@ func TestTheCompletedFileHoldsTheTimestampAndNothingElse(t *testing.T) {
 	}
 	if got, want := string(raw), written.Format(time.RFC3339Nano); got != want {
 		t.Errorf("the completed file holds %q, the CLI expects exactly %q", got, want)
+	}
+	for _, pair := range [][2]string{{".txt", "-color.txt"}, {"-status", "-status-color"}, {"-status-historical", "-status-historical-color"}} {
+		for _, suffix := range pair {
+			data, err := os.ReadFile(derivedStateFile(cfg.StateFile, suffix))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := strings.Contains(string(data), "\x1b["), suffix == pair[1]; got != want {
+				t.Errorf("unexpected colour in %s: %q", suffix, data)
+			}
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ const (
 	SavedIPDiffers = "saved IP differs"
 	NotOnNetwork   = "not on the network"
 	NotSaved       = "not in the device snapshot"
+	Offline        = "offline on NetBird"
 )
 
 // Status is the subset of NetBird v0.84.1's status --json output used for discovery.
@@ -42,8 +43,20 @@ type Status struct {
 }
 
 type Peer struct {
-	FQDN string `json:"fqdn"`
-	IP   string `json:"netbirdIp"`
+	FQDN   string `json:"fqdn"`
+	IP     string `json:"netbirdIp"`
+	Status string `json:"status"`
+}
+
+// Reachable reports a peer NetBird can carry traffic to: connected, or idle
+// with its connection opened on the first packet. A status-less document from
+// an older client counts as reachable.
+func (p Peer) Reachable() bool {
+	switch p.Status {
+	case "", "Connected", "Idle":
+		return true
+	}
+	return false
 }
 
 // Disconnected reports daemon states that explicitly say the VPN is down.
@@ -130,6 +143,7 @@ type Device struct {
 	// display name. Compare DNS names case-insensitively without a final dot.
 	Name string `json:"name"`
 	IP   string `json:"ip"`
+	OS   string `json:"os,omitempty"`
 }
 
 func ReadSnapshot(path string) (*Snapshot, error) {
@@ -213,6 +227,7 @@ type Match struct {
 	Name    string
 	Address string
 	State   string
+	OS      string
 }
 
 // MatchPeers compares the management URL exactly, then compares each peer
@@ -221,10 +236,14 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 	if s.ManagementURL != status.Management.URL {
 		return nil, ErrServerMismatch
 	}
-	saved := make(map[string]netip.Addr, len(s.Devices))
+	type savedDevice struct {
+		address netip.Addr
+		os      string
+	}
+	saved := make(map[string]savedDevice, len(s.Devices))
 	for _, device := range s.Devices {
 		if addr, ok := ipv4(device.IP); ok {
-			saved[dnsName(device.Name)] = addr
+			saved[dnsName(device.Name)] = savedDevice{address: addr, os: device.OS}
 		}
 	}
 
@@ -236,21 +255,24 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 		if !ok {
 			continue
 		}
-		match := Match{Name: name, Address: addr.String()}
-		switch expected, ok := saved[name]; {
+		expected, ok := saved[name]
+		match := Match{Name: name, Address: addr.String(), OS: expected.os}
+		switch {
 		case !ok:
 			match.State = NotSaved
-		case expected != addr:
+		case expected.address != addr:
 			match.State = SavedIPDiffers
+		case !peer.Reachable():
+			match.State = Offline
 		}
 		matches = append(matches, match)
 		seen[name] = true
 	}
 
 	local, _ := netip.ParsePrefix(status.IP)
-	for name, addr := range saved {
-		if !seen[name] && addr != local.Addr() {
-			matches = append(matches, Match{Name: name, Address: addr.String(), State: NotOnNetwork})
+	for name, device := range saved {
+		if !seen[name] && device.address != local.Addr() {
+			matches = append(matches, Match{Name: name, Address: device.address.String(), State: NotOnNetwork, OS: device.os})
 		}
 	}
 	return matches, nil

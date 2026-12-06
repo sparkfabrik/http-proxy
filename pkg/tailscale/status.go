@@ -28,6 +28,7 @@ type Peer struct {
 	Name string
 	// Address is the peer's IPv4 tailnet address.
 	Address string
+	OS      string
 	// SkipReason says why a machine is not probed, and is empty when it may be.
 	SkipReason string
 }
@@ -40,6 +41,7 @@ func (p Peer) Probeable() bool {
 // node is the subset of a status entry this package reads.
 type node struct {
 	HostName     string   `json:"HostName"`
+	OS           string   `json:"OS"`
 	Online       bool     `json:"Online"`
 	UserID       int64    `json:"UserID"`
 	TailscaleIPs []string `json:"TailscaleIPs"`
@@ -105,6 +107,7 @@ func (s *Status) Peers() []Peer {
 			ID:         id,
 			Name:       n.HostName,
 			Address:    firstIPv4(n.TailscaleIPs),
+			OS:         n.OS,
 			SkipReason: skipReason(n, s.Self),
 		})
 	}

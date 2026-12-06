@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `status` shows proxy, DNS, monitoring, and per-VPN forwarding in a compact view. Use `status --verbose` for the Compose container table. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
+- Peer discovery skips phones, tablets and TVs, backs off for up to 15 minutes, checks a device again when it comes back online, and retries all eligible devices on `peers refresh`. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
+- `peers status` groups devices without a running proxy into one line per VPN. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
+- `peers status` shows one table per VPN with short machine names, accurate counts, and colour on terminals. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
 - The old Tailscale commands remain compatibility names for the `peers` commands. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
 - Peer probes connect directly and refuse redirects. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
 - The proxy writes state files with the host user’s ownership. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))

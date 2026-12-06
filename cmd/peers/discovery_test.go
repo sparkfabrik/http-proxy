@@ -431,8 +431,14 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 	if got := backoff(interval, 3); got != 40*time.Second {
 		t.Errorf("backoff after three failures = %s, want 40s", got)
 	}
+	if got := backoff(time.Minute, 4); got != 8*time.Minute {
+		t.Errorf("backoff after four failures = %s, want 8m", got)
+	}
 	if got := backoff(interval, 30); got != maxProbeBackoff {
 		t.Errorf("backoff after thirty failures = %s, want %s", got, maxProbeBackoff)
+	}
+	if got := backoff(2*time.Hour, 1); got != maxProbeBackoff {
+		t.Errorf("initial backoff with a two-hour discovery interval = %s, want %s", got, maxProbeBackoff)
 	}
 }
 
@@ -848,5 +854,37 @@ func TestTheStateDirectoryIsCreatedOwnerOnly(t *testing.T) {
 		if perm := info.Mode().Perm(); perm&0o044 == 0 {
 			t.Errorf("%s mode = %o, want it readable by a user who does not own it", name, perm)
 		}
+	}
+}
+
+// switchingSource serves whichever document the test points it at.
+type switchingSource struct{ document *string }
+
+func (s switchingSource) Status(ctx context.Context) (*tailscale.Status, error) {
+	return fakeSource{document: *s.document}.Status(ctx)
+}
+
+func TestAMachineBackOnlineIsProbedAtOnce(t *testing.T) {
+	online := `{
+  "Self": {"HostName": "machine-a", "Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.1"]},
+  "Peer": {"nodekey:01": {"HostName": "machine-b", "Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.2"]}}
+}`
+	offline := strings.Replace(online, `"Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.2"]`, `"Online": false, "UserID": 1, "TailscaleIPs": ["100.64.0.2"]`, 1)
+	document := online
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{"http://http-proxy:8080": nil}}
+	d := testDiscovery(t, &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Minute}, switchingSource{&document}, probe)
+
+	probes := func() int { return strings.Count(strings.Join(probe.calls, " "), peerURL("100.64.0.2")) }
+	d.runCycle(t.Context()) // refused: machine-b starts backing off
+	d.runCycle(t.Context()) // still inside its back-off
+	if got := probes(); got != 1 {
+		t.Fatalf("machine-b was probed %d times during its back-off, want 1", got)
+	}
+	document = offline
+	d.runCycle(t.Context())
+	document = online
+	d.runCycle(t.Context())
+	if got := probes(); got != 2 {
+		t.Errorf("machine-b back online was probed %d times in total, want 2: once before and once on its return", got)
 	}
 }

@@ -31,13 +31,15 @@ func TestSnapshotWarningsNameOnlyTrustedAdoptedPeers(t *testing.T) {
 		return result, err
 	}
 	report := d.runCycle(t.Context())
-	wantWarnings := []string{"at least 90 days old", "not on the network", "saved IP differs", "machine-b (10.12.0.2): reports a newer"}
-	rendered := report.contactedOnly()
-	text := rendered.Render()
+	wantWarnings := []string{"at least 90 days old", "not on the network", "saved IP differs", "machine-b has a newer device list than this machine."}
+	text := report.Render()
 	for _, want := range wantWarnings {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Count(text, snapshotFix) != 1 {
+		t.Errorf("snapshot fix is repeated or missing: %s", text)
 	}
 	if strings.Contains(text, "unknown") || len(report.Warnings) != len(wantWarnings) {
 		t.Errorf("unexpected warnings: %+v", report.Warnings)
@@ -45,9 +47,8 @@ func TestSnapshotWarningsNameOnlyTrustedAdoptedPeers(t *testing.T) {
 	if p := networkPeer(t, report.Networks[1], "machine-b"); len(p.Hosts) != 1 || p.Hosts[0] != "netbird.loc" {
 		t.Fatalf("snapshot warnings blocked forwarding: %+v", p)
 	}
-	if !strings.Contains(report.brief(), "4 warnings") {
-		t.Errorf("brief does not report warnings: %s", report.brief())
-	}
+	requireReportText(t, report.status(false, false),
+		"NetBird      ! 1 hostname from machine-b · discovery warnings")
 	path := filepath.Join(cfg.TraefikDynamicDir, traefikapi.SnapshotMiddlewareName+".yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
