@@ -1598,7 +1598,7 @@ recreate_stack() {
 # Pull latest images and recreate only changed containers (preserves volumes)
 upgrade_stack() {
   log_info "Pulling latest images..."
-  dc_cmd pull
+  dc_cmd pull --quiet
 
   log_info "Recreating containers with updated images..."
   dc_cmd up -d

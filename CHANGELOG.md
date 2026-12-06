@@ -67,6 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A logged-out or stopped Tailscale is reported as not connected instead of an empty tailnet. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))
+- `upgrade` no longer prints every image layer it pulls. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))
 - Peer routes are withdrawn when their status source fails, even if the local Traefik API also fails. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
 - A certificate whose hostname contains `-key`, such as `my-keycloak.spark.loc`, is served: the key filter in the Traefik entrypoint matches the `-key.pem` suffix instead of the substring ([#163](https://github.com/sparkfabrik/http-proxy/issues/163))
 - `hosts` reports only what Traefik serves, including containers whose rule names several hostnames
