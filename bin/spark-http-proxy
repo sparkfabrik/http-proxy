@@ -391,7 +391,7 @@ _${script_name//-/_}_completion() {
     prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
     # Available commands
-    commands="version help self-test start status hosts restart start-with-metrics stop-metrics clean destroy logs dashboard grafana prometheus configure-dns completion install-completion certs upgrade self-update up down pull build ps top exec show-config peers start-with-tailscale stop-tailscale tailscale-peers tailscale-status"
+    commands="version help self-test start status hosts restart start-with-metrics stop-metrics clean destroy logs dashboard grafana prometheus configure-dns completion install-completion certs upgrade self-update up down pull build ps top exec show-config peers"
 
     # Available services for logs command
     services="traefik dinghy_layer join_networks dns tailscale_peers prometheus grafana"
@@ -1230,11 +1230,11 @@ peers_refresh() {
 # Preserve the legacy command's strict Tailscale file refresh.
 tailscale_refresh_peers() {
   if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
-    log_warning "Tailnet peer routing is disabled. Run ${0} start-with-tailscale."
+    log_warning "Tailnet peer routing is disabled. Run ${0} peers enable tailscale."
     return 1
   fi
   if ! is_running tailscale_peers; then
-    log_warning "Tailnet peer routing is not running. Run ${0} start-with-tailscale."
+    log_warning "Tailnet peer routing is not running. Run ${0} start."
     return 1
   fi
   if [[ "${TAILSCALE_SOURCE}" == "file" ]] && ! write_tailscale_status true; then
@@ -1894,7 +1894,7 @@ tailscale-peers)
   fi
   log_info "Use ${0} peers status" >&2
   if [[ "${TAILSCALE_ENABLED}" != "true" ]]; then
-    log_warning "Tailnet peer routing is disabled. Run ${0} start-with-tailscale."
+    log_warning "Tailnet peer routing is disabled. Run ${0} peers enable tailscale."
     exit 0
   fi
   if [[ "${peers_json}" == "true" ]]; then
