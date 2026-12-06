@@ -915,11 +915,26 @@ remove_launchd_status_agent() {
   log_info "Status refresh removed"
 }
 
+# Publish status through a rename, including a marker when an installed client
+# cannot be read. Discovery needs to distinguish that from an absent VPN.
+publish_vpn_status() {
+  local temp="$1" destination="$2" unavailable="${3:-false}"
+  if [[ "${unavailable}" == "true" ]] && ! printf '%s\n' '{"statusUnavailable":true}' >"${temp}"; then
+    rm -f "${temp}"
+    return 1
+  fi
+  if ! chmod 600 "${temp}" || ! mv "${temp}" "${destination}"; then
+    rm -f "${temp}"
+    return 1
+  fi
+}
+
 # Writes the tailnet status document the file source reads, through a rename.
 write_tailscale_status() {
   local client temp quiet="${1:-false}"
 
   if ! client="$(resolve_tailscale_client)"; then
+    rm -f "${TAILSCALE_STATUS_FILE}"
     log_error "Tailscale command-line client not found"
     log_info "Looked on PATH and in /Applications/Tailscale.app/Contents/MacOS/Tailscale"
     return 1
@@ -929,16 +944,14 @@ write_tailscale_status() {
 
   temp="$(mktemp "${STATE_DIR}/tailscale-status.json.XXXXXX")" || return 1
   if ! "${client}" status --json >"${temp}" 2>/dev/null || [[ ! -s "${temp}" ]]; then
-    rm -f "${temp}" "${TAILSCALE_STATUS_FILE}"
+    publish_vpn_status "${temp}" "${TAILSCALE_STATUS_FILE}" true ||
+      log_warning "Could not record that Tailscale status is unavailable"
     log_error "Failed to read the tailnet status from ${client}"
     log_info "Check that Tailscale is running and connected"
     return 1
   fi
 
-  if ! chmod 600 "${temp}" || ! mv "${temp}" "${TAILSCALE_STATUS_FILE}"; then
-    rm -f "${temp}"
-    return 1
-  fi
+  publish_vpn_status "${temp}" "${TAILSCALE_STATUS_FILE}" || return 1
   [[ "${quiet}" == "true" ]] && return 0
   log_success "Tailnet status written to ${TAILSCALE_STATUS_FILE}"
   summarise_tailscale_status "${TAILSCALE_STATUS_FILE}"
@@ -1001,35 +1014,38 @@ resolve_netbird_client() {
 write_netbird_status() {
   local client temp
   if ! client="$(resolve_netbird_client)"; then
+    rm -f "${NETBIRD_STATUS_FILE}"
     log_error "NetBird client not found. Install NetBird and run netbird up."
     return 1
   fi
   ensure_state_dir || return 1
   temp="$(mktemp "${STATE_DIR}/netbird-status.json.XXXXXX")" || return 1
   if ! "${client}" status --json >"${temp}" 2>/dev/null || [[ ! -s "${temp}" ]]; then
-    rm -f "${temp}" "${NETBIRD_STATUS_FILE}"
+    publish_vpn_status "${temp}" "${NETBIRD_STATUS_FILE}" true ||
+      log_warning "Could not record that NetBird status is unavailable"
     log_error "NetBird did not return status. Start the NetBird client and run netbird up."
     return 1
   fi
-  if ! chmod 600 "${temp}" || ! mv "${temp}" "${NETBIRD_STATUS_FILE}"; then
-    rm -f "${temp}"
-    return 1
-  fi
+  publish_vpn_status "${temp}" "${NETBIRD_STATUS_FILE}"
 }
 
 # Write both installed clients so the service can detect conflicting VPN ranges.
 peers_write_status() {
   if resolve_tailscale_client >/dev/null; then
     write_tailscale_status true || log_warning "Tailscale status refresh failed"
-  elif [[ "${TAILSCALE_ENABLED}" == "true" ]]; then
-    rm -f "${TAILSCALE_STATUS_FILE}"
-    log_warning "Tailscale client missing. Install Tailscale and run tailscale up."
+  else
+    rm -f "${TAILSCALE_STATUS_FILE}" || log_warning "Could not remove the previous Tailscale status"
+    if [[ "${TAILSCALE_ENABLED}" == "true" && "${TAILSCALE_SOURCE}" == "file" ]]; then
+      log_warning "Tailscale client missing. Install Tailscale and run tailscale up."
+    fi
   fi
   if resolve_netbird_client >/dev/null; then
     write_netbird_status || log_warning "NetBird status refresh failed"
-  elif [[ "${NETBIRD_ENABLED}" == "true" ]]; then
-    rm -f "${NETBIRD_STATUS_FILE}"
-    log_warning "NetBird client missing. Install NetBird and run netbird up."
+  else
+    rm -f "${NETBIRD_STATUS_FILE}" || log_warning "Could not remove the previous NetBird status"
+    if [[ "${NETBIRD_ENABLED}" == "true" ]]; then
+      log_warning "NetBird client missing. Install NetBird and run netbird up."
+    fi
   fi
 }
 
@@ -1110,6 +1126,7 @@ peers_login() {
 }
 
 apply_peer_choice() {
+  local stop_status=0
   resolve_peer_choices
   resolve_tailscale_source
   apply_optional_stacks
@@ -1120,8 +1137,15 @@ apply_peer_choice() {
   if peers_enabled; then
     dc_tailscale up -d --no-deps tailscale_peers
   else
-    dc_tailscale stop tailscale_peers
+    dc_tailscale stop tailscale_peers || stop_status=$?
+    dc_cmd exec -T traefik sh -c 'rm -f -- /traefik/dynamic/tailscale-peer-*.yaml' || return 1
+    return "${stop_status}"
   fi
+}
+
+check_peer_status() {
+  dc_tailscale run --rm -T --no-deps --user "$(id -u):$(id -g)" \
+    tailscale_peers /usr/local/bin/peers check-status "$1"
 }
 
 peers_enable() {
@@ -1130,15 +1154,18 @@ peers_enable() {
     write_tailscale_status true || return 1
     if resolve_netbird_client >/dev/null; then
       write_netbird_status || true
+    else
+      rm -f "${NETBIRD_STATUS_FILE}"
     fi
   else
     write_netbird_status || return 1
     if resolve_tailscale_client >/dev/null; then
       write_tailscale_status true || true
+    else
+      rm -f "${TAILSCALE_STATUS_FILE}"
     fi
   fi
-  dc_tailscale run --rm -T --no-deps --user "$(id -u):$(id -g)" \
-    tailscale_peers /usr/local/bin/peers check-status "${network}" || return 1
+  check_peer_status "${network}" || return 1
   if [[ "${network}" == "netbird" && ! -f "${NETBIRD_SNAPSHOT_FILE}" ]]; then
     peers_login || return 1
   fi
@@ -1844,9 +1871,15 @@ restart)
 start-with-tailscale)
   log_info "Starting HTTP Proxy with tailnet peer routing..."
   log_info "Use ${0} peers enable tailscale followed by ${0} start" >&2
-  peers_enable tailscale
+  record_stack tailscale
+  resolve_peer_choices
+  resolve_tailscale_source
+  apply_optional_stacks
   ensure_state_dir
   prepare_peer_routing
+  if [[ "${TAILSCALE_ENABLED}" == "true" && "${TAILSCALE_SOURCE}" == "file" ]] && ! check_peer_status tailscale; then
+    log_warning "Tailscale status check failed. Starting the proxy anyway."
+  fi
   recreate_stack
   echo ""
   log_success "HTTP Proxy running with peer routing"

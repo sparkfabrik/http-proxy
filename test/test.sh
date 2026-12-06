@@ -2882,7 +2882,7 @@ test_peers_command_group() (
     . "${defs}"
 
     local docker_log="${work}/docker.log" checks_fail=true login_fail=false running=false
-    local timer_log="${work}/systemctl.log"
+    local timer_log="${work}/systemctl.log" netbird_status_available=false
     dc_tailscale() {
         printf '%s\n' "$*" >>"${docker_log}"
         if [[ "$*" == *" check-status "* ]]; then
@@ -2902,13 +2902,21 @@ test_peers_command_group() (
     is_running() { [[ "${running}" == "true" ]]; }
     resolve_netbird_client() { printf '%s\n' fixture_netbird; }
     resolve_tailscale_client() { printf '%s\n' fixture_tailscale; }
-    fixture_netbird() { printf '{"netbirdIp":"10.12.0.1/16"}\n'; }
+    fixture_netbird() {
+        [[ "${netbird_status_available}" == "true" ]] || return 1
+        printf '{"netbirdIp":"10.12.0.1/16"}\n'
+    }
     fixture_tailscale() { printf '{"BackendState":"Running"}\n'; }
 
     if needs_prerequisites peers write-status; then
         error "the scheduled writer requires Docker"
         return 1
     fi
+    if write_netbird_status 2>/dev/null || ! grep -Fxq '{"statusUnavailable":true}' "${NETBIRD_STATUS_FILE}"; then
+        error "a failed NetBird status must leave an unavailable marker"
+        return 1
+    fi
+    netbird_status_available=true
     peers_command write-status && [[ -s "${NETBIRD_STATUS_FILE}" && -s "${TAILSCALE_STATUS_FILE}" ]] || return 1
 
     if peers_command enable >/dev/null 2>&1 || peers_command login tailscale >/dev/null 2>&1 ||

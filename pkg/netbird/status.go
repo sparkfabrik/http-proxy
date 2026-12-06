@@ -26,9 +26,10 @@ const (
 
 // Status is the subset of NetBird v0.84.1's status --json output used for discovery.
 type Status struct {
-	DaemonStatus string `json:"daemonStatus"`
-	IP           string `json:"netbirdIp"`
-	Management   struct {
+	StatusUnavailable bool   `json:"statusUnavailable"`
+	DaemonStatus      string `json:"daemonStatus"`
+	IP                string `json:"netbirdIp"`
+	Management        struct {
 		URL string `json:"url"`
 	} `json:"management"`
 	Peers struct {
@@ -45,8 +46,20 @@ type Peer struct {
 	IP   string `json:"netbirdIp"`
 }
 
-// ReadStatus reads and validates the host-written document. A readable range
-// can accompany a peer-detail error and still be used to detect VPN overlap.
+// Disconnected reports daemon states that explicitly say the VPN is down.
+func (s *Status) Disconnected() bool {
+	if s.StatusUnavailable {
+		return false
+	}
+	switch s.DaemonStatus {
+	case "Idle", "NeedsLogin", "LoginFailed", "SessionExpired":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReadStatus reads and validates the host-written document.
 func ReadStatus(path string, now time.Time, maxAge time.Duration) (*Status, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -67,6 +80,9 @@ func ReadStatus(path string, now time.Time, maxAge time.Duration) (*Status, erro
 		return nil, fmt.Errorf("decode NetBird status: %w", err)
 	}
 	status.UpdatedAt = info.ModTime().UTC()
+	if status.StatusUnavailable {
+		return &status, errors.New("NetBird client is installed but status is unavailable")
+	}
 	if status.DaemonStatus != "Connected" {
 		return &status, fmt.Errorf("NetBird is not connected (daemon status %q)", status.DaemonStatus)
 	}

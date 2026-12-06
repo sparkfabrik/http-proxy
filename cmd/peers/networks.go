@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/netip"
+	"os"
 	"time"
 
 	"github.com/sparkfabrik/http-proxy/pkg/netbird"
@@ -51,54 +54,83 @@ func (d *discovery) newReport() *Report {
 func (d *discovery) discoverNetworks(ctx context.Context, report *Report) []candidate {
 	tsReport, nbReport := &report.Networks[0], &report.Networks[1]
 	var ts *tailscale.Status
+	var tsErr error
 	var candidates []candidate
 	if tsReport.Enabled {
 		peers, status, err := d.discover(ctx)
-		ts = status
+		ts, tsErr = status, err
 		candidates = append(candidates, peers...)
 		if status != nil {
 			tsReport.SourceUpdatedAt = status.UpdatedAt.UTC()
 		}
 		if err != nil {
 			tsReport.SourceError = err.Error()
-			tsReport.Fix = "Run tailscale status. If disconnected, run tailscale up, then spark-http-proxy peers refresh."
+			tsReport.Fix = tailscaleStatusFix
 		}
 		report.SourceUpdatedAt, report.SourceError = tsReport.SourceUpdatedAt, tsReport.SourceError
 	} else if nbReport.Enabled {
-		ts, _ = d.source.Status(ctx)
+		ts, tsErr = d.source.Status(ctx)
 	}
-	if ts == nil && nbReport.Enabled && d.overlapSource != nil {
-		ts, _ = d.overlapSource.Status(ctx)
+	if ts == nil && nbReport.Enabled && d.overlapSource != nil && !errors.Is(tsErr, tailscale.ErrDisconnected) {
+		status, err := d.overlapSource.Status(ctx)
+		if !errors.Is(err, os.ErrNotExist) {
+			ts, tsErr = status, err
+		}
 	}
 
 	var nb *netbird.Status
+	var nbErr error
 	if !nbReport.Enabled && d.netbird.SnapshotFile != "" {
 		if snapshot, err := netbird.ReadSnapshot(d.netbird.SnapshotFile); err == nil {
 			nbReport.SnapshotCreatedAt = snapshot.CreatedAt
 		}
 	}
 	if d.netbird.StatusFile != "" {
-		var err error
-		nb, err = netbird.ReadStatus(d.netbird.StatusFile, report.UpdatedAt, d.netbird.StatusMaxAge)
+		nb, nbErr = netbird.ReadStatus(d.netbird.StatusFile, report.UpdatedAt, d.netbird.StatusMaxAge)
 		if nbReport.Enabled {
-			candidates = append(candidates, d.netbirdCandidates(nb, err, nbReport, report.UpdatedAt)...)
+			candidates = append(candidates, d.netbirdCandidates(nb, nbErr, nbReport, report.UpdatedAt)...)
 		}
 	}
 
-	if ts != nil && (ts.BackendState == "" || ts.BackendState == "Running") && nb != nil && nb.Range.IsValid() {
-		for i, peer := range candidates {
-			if peer.skipState == netbird.NotOnNetwork {
-				continue
-			}
-			addr, err := netip.ParseAddr(peer.address)
-			if err == nil && tailscaleRange.Contains(addr) && nb.Range.Contains(addr) {
-				candidates[i].skipState = overlapState
-				candidates[i].skipReason = "address is in both " + nb.Range.String() + " (NetBird) and " + tailscaleRange.String() + " (Tailscale)"
-				candidates[i].fix = "Disconnect one VPN or use a non-overlapping NetBird range."
-			}
-		}
-	}
+	skipOverlappingCandidates(candidates, ts, tsErr, nb, nbErr)
 	return sortCandidates(candidates)
+}
+
+const tailscaleStatusFix = "Run tailscale status. If disconnected, run tailscale up, then spark-http-proxy peers refresh."
+
+func skipOverlappingCandidates(candidates []candidate, ts *tailscale.Status, tsErr error, nb *netbird.Status, nbErr error) {
+	tsRunning := ts != nil && (ts.BackendState == "" || ts.BackendState == "Running")
+	if ts != nil && !tsRunning && !ts.Disconnected() {
+		tsErr = fmt.Errorf("Tailscale backend state %q is inconclusive", ts.BackendState)
+	}
+	tsUnknown := tsErr != nil && !errors.Is(tsErr, os.ErrNotExist) && !errors.Is(tsErr, tailscale.ErrDisconnected)
+	nbUnknown := nbErr != nil && !errors.Is(nbErr, os.ErrNotExist) && (nb == nil || !nb.Disconnected())
+
+	for i, peer := range candidates {
+		if peer.skipState == netbird.NotOnNetwork {
+			continue
+		}
+		addr, err := netip.ParseAddr(peer.address)
+		if err != nil || !tailscaleRange.Contains(addr) {
+			continue
+		}
+
+		c := &candidates[i]
+		switch {
+		case peer.network == tailscaleNetwork && nbUnknown:
+			c.skipReason = "NetBird's IPv4 range is unknown: " + nbErr.Error()
+			c.fix = netbird.StatusFix(nbErr)
+		case peer.network == netbirdNetwork && tsUnknown:
+			c.skipReason = "Tailscale's IPv4 range is unknown: " + tsErr.Error()
+			c.fix = tailscaleStatusFix
+		case (tsRunning || peer.network == tailscaleNetwork && tsUnknown) && nbErr == nil && nb != nil && nb.Range.Contains(addr):
+			c.skipReason = "address is in both " + nb.Range.String() + " (NetBird) and " + tailscaleRange.String() + " (Tailscale)"
+			c.fix = "Disconnect one VPN or use a non-overlapping NetBird range."
+		default:
+			continue
+		}
+		c.skipState = overlapState
+	}
 }
 
 func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, report *NetworkReport, now time.Time) []candidate {
@@ -159,7 +191,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 func mergeInstallations(results []probeResult) {
 	netbirdIDs := make(map[string]bool)
 	for _, result := range results {
-		if result.network == netbirdNetwork && result.installationID != "" {
+		if result.network == netbirdNetwork && result.status == statusOK && result.installationID != "" {
 			netbirdIDs[result.installationID] = true
 		}
 	}

@@ -5,6 +5,7 @@ package tailscale
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -44,16 +45,30 @@ type node struct {
 	TailscaleIPs []string `json:"TailscaleIPs"`
 }
 
+// ErrDisconnected identifies a daemon that reports it is down without a self node.
+var ErrDisconnected = errors.New("Tailscale is not connected")
+
 // Status is the tailnet status document, the one `tailscale status --json`
 // prints and the daemon's local API returns.
 type Status struct {
-	BackendState string           `json:"BackendState"`
-	Self         *node            `json:"Self"`
-	Peer         map[string]*node `json:"Peer"`
+	StatusUnavailable bool             `json:"statusUnavailable"`
+	BackendState      string           `json:"BackendState"`
+	Self              *node            `json:"Self"`
+	Peer              map[string]*node `json:"Peer"`
 
 	// UpdatedAt is when the document was produced, set by the source: the
 	// document itself does not say.
 	UpdatedAt time.Time `json:"-"`
+}
+
+// Disconnected reports backend states that explicitly say the VPN is down.
+func (s *Status) Disconnected() bool {
+	switch s.BackendState {
+	case "Stopped", "NeedsLogin":
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseStatus decodes a status document, rejecting one without a self node.
@@ -62,7 +77,13 @@ func ParseStatus(r io.Reader) (*Status, error) {
 	if err := json.NewDecoder(r).Decode(&status); err != nil {
 		return nil, fmt.Errorf("failed to decode the tailnet status: %w", err)
 	}
+	if status.StatusUnavailable {
+		return nil, errors.New("Tailscale client is installed but status is unavailable")
+	}
 	if status.Self == nil {
+		if status.Disconnected() {
+			return nil, fmt.Errorf("%w (backend state %q)", ErrDisconnected, status.BackendState)
+		}
 		return nil, fmt.Errorf("tailnet status carries no self node")
 	}
 	return &status, nil

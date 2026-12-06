@@ -143,7 +143,7 @@ EOF
 # Writes the middleware that identifies this proxy to other machines.
 write_proxy_declaration() {
     if [ ! -s "${INSTALLATION_ID_FILE}" ]; then
-        id_tmp=$(mktemp "${INSTALLATION_ID_FILE}.XXXXXX.tmp") || return 1
+        id_tmp=$(mktemp "${INSTALLATION_ID_FILE}.tmp.XXXXXX") || return 1
         if ! cat /proc/sys/kernel/random/uuid > "${id_tmp}"; then
             rm -f "${id_tmp}"
             return 1

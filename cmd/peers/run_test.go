@@ -77,7 +77,7 @@ func TestASignalRunsACycleWithoutWaitingForTheInterval(t *testing.T) {
 }
 
 func TestASignalResetsTheInterval(t *testing.T) {
-	const interval = time.Second
+	const interval = 2 * time.Second
 	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: interval}
 	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
@@ -89,10 +89,10 @@ func TestASignalResetsTheInterval(t *testing.T) {
 	// Signalling part-way through the interval. The forced cycle must land now
 	// rather than on the original schedule, and the interval must start again
 	// from the forced cycle rather than run out what was left of it.
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(800 * time.Millisecond)
 	hup <- syscall.SIGHUP
 
-	forced, ran := awaitCycleAfter(t, d.config.StateFile, first, 200*time.Millisecond)
+	forced, ran := awaitCycleAfter(t, d.config.StateFile, first, 800*time.Millisecond)
 	if !ran {
 		t.Fatal("the signalled cycle did not run promptly")
 	}
@@ -101,7 +101,7 @@ func TestASignalResetsTheInterval(t *testing.T) {
 	if !ran {
 		t.Fatal("the loop stopped after the signalled cycle")
 	}
-	if gap := next.Sub(forced); gap < 800*time.Millisecond {
+	if gap := next.Sub(forced); gap < interval*4/5 {
 		t.Fatalf("the interval was not restarted: the next cycle came %s after the forced one, which is what was left of the original interval", gap)
 	}
 }

@@ -59,6 +59,20 @@ func TestTraefikEntrypointPersistsDeclarationAndClearsProxyVariables(t *testing.
 `), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// GNU mktemp permits a suffix after the Xs. The Traefik image uses BusyBox.
+	mktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FIXTURE_MKTEMP", mktemp)
+	if err := os.WriteFile(filepath.Join(dir, "mktemp"), []byte(`#!/bin/sh
+case "$1" in
+  *XXXXXX) exec "$FIXTURE_MKTEMP" "$@" ;;
+  *) exit 1 ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
 		t.Setenv(name, "http://proxy.test")

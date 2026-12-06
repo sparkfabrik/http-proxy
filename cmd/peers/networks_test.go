@@ -256,11 +256,13 @@ func TestUntrustedRoutesWithdrawDuringLocalAPIFailure(t *testing.T) {
 			case "server mismatch":
 				writePeerFixture(t, d.netbird.StatusFile, strings.Replace(nbStatus, "https://vpn.test", "https://other.test", 1))
 			case "status stale":
+				keep = ""
 				old := time.Now().Add(-24 * time.Hour)
 				if err := os.Chtimes(d.netbird.StatusFile, old, old); err != nil {
 					t.Fatal(err)
 				}
 			case "status malformed":
+				keep = ""
 				writePeerFixture(t, d.netbird.StatusFile, "{")
 			case "tailscale unavailable":
 				d.source = fakeSource{err: os.ErrNotExist}
@@ -303,5 +305,129 @@ func TestHiddenNetBirdStatusShowsProfileClaimHint(t *testing.T) {
 	want := "Run sudo netbird profile claim default, then spark-http-proxy peers refresh."
 	if got := report.Networks[1].Fix; got != want || !strings.Contains(report.Render(), want) {
 		t.Errorf("hidden status hint = %q, want %q in both reports", got, want)
+	}
+}
+
+func TestUnknownNetBirdRangeWithdrawsTailscaleRoutesInsideCGNAT(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		want       string
+		shouldSkip bool
+	}{
+		{name: "hidden", want: "profile claim default", shouldSkip: true},
+		{name: "stale", want: "freshness window", shouldSkip: true},
+		{name: "malformed", want: "decode NetBird status", shouldSkip: true},
+		{name: "unreadable", want: "decode NetBird status", shouldSkip: true},
+		{name: "marker", want: "status is unavailable", shouldSkip: true},
+		{name: "disconnected"},
+		{name: "absent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+				"http://http-proxy:8080": nil,
+				peerURL("100.64.0.2"):    {hostRoute("inside.loc")},
+				peerURL("192.0.2.3"):     {hostRoute("outside.loc")},
+			}}
+			cfg := &config.TailscaleConfig{Enabled: true}
+			tsStatus := strings.Replace(tailnetStatus, "100.64.0.3", "192.0.2.3", 1)
+			d := testDiscovery(t, cfg, fakeSource{document: tsStatus}, probe)
+			configureNetBird(t, d, false, nbStatus, nbSnapshot)
+			d.runCycle(t.Context())
+			route := filepath.Join(cfg.TraefikDynamicDir, "tailscale-peer-machine-b.yaml")
+			if _, err := os.Stat(route); err != nil {
+				t.Fatal(err)
+			}
+			path := d.netbird.StatusFile
+			switch tt.name {
+			case "hidden":
+				writePeerFixture(t, path, `{"daemonStatus":"Connected","peers":{"total":0,"details":null}}`)
+			case "stale":
+				old := time.Now().Add(-time.Hour)
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+			case "malformed":
+				writePeerFixture(t, path, "{")
+			case "unreadable":
+				d.netbird.StatusFile = t.TempDir()
+			case "marker":
+				writePeerFixture(t, path, `{"statusUnavailable":true}`)
+			case "disconnected":
+				writePeerFixture(t, path, `{"daemonStatus":"Idle"}`)
+			case "absent":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			probe.calls = nil
+			report := d.runCycle(t.Context())
+			if !slices.Contains(probe.calls, peerURL("192.0.2.3")) {
+				t.Errorf("address outside CGNAT was skipped: %v", probe.calls)
+			}
+			peer := networkPeer(t, report.Networks[0], "machine-b")
+			_, err := os.Stat(route)
+			if !tt.shouldSkip {
+				if err != nil || peer.State != "forwarding" || !peer.Contacted {
+					t.Fatalf("absent or disconnected NetBird blocked Tailscale: %+v, %v", peer, err)
+				}
+				return
+			}
+			rendered := report.contactedOnly()
+			if !os.IsNotExist(err) || peer.Contacted || slices.Contains(probe.calls, peerURL("100.64.0.2")) ||
+				peer.State != overlapState || !strings.Contains(peer.Reason, "NetBird's IPv4 range is unknown") ||
+				peer.Fix == "" || !strings.Contains(rendered.Render(), tt.want) {
+				t.Errorf("Tailscale did not fail closed: peer %+v, calls %v, route stat %v", peer, probe.calls, err)
+			}
+		})
+	}
+}
+
+func TestUnknownTailscaleStatusSkipsNetBirdInsideCGNAT(t *testing.T) {
+	for _, tt := range []struct {
+		state string
+		skip  bool
+	}{
+		{`{"statusUnavailable":true}`, true},
+		{`{"BackendState":"Stopped"}`, false},
+		{"", false},
+	} {
+		t.Run(tt.state, func(t *testing.T) {
+			cfg := &config.TailscaleConfig{}
+			probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+				"http://http-proxy:8080": nil,
+				peerURL("100.64.0.2"):    {hostRoute("nb.loc")},
+			}}
+			d := testDiscovery(t, cfg, fakeSource{err: os.ErrNotExist}, probe)
+			configureNetBird(t, d, true,
+				strings.ReplaceAll(nbStatus, "10.12.0.", "100.64.0."),
+				strings.ReplaceAll(nbSnapshot, "10.12.0.", "100.64.0."))
+			path := filepath.Join(t.TempDir(), "tailscale-status.json")
+			if tt.state != "" {
+				writePeerFixture(t, path, tt.state)
+			}
+			d.overlapSource = tailscale.NewFileSource(path, time.Minute)
+			report := d.runCycle(t.Context())
+			peer := networkPeer(t, report.Networks[1], "machine-b")
+			if tt.skip {
+				if peer.State != overlapState || peer.Contacted || !strings.Contains(peer.Reason, "Tailscale's IPv4 range is unknown") ||
+					!strings.Contains(peer.Fix, "peers refresh") {
+					t.Errorf("NetBird did not fail closed: %+v", peer)
+				}
+			} else if peer.State != "forwarding" || !peer.Contacted {
+				t.Errorf("absent or disconnected Tailscale blocked NetBird: %+v", peer)
+			}
+		})
+	}
+}
+
+func TestFailedNetBirdProbeDoesNotMergeTailscaleInstallation(t *testing.T) {
+	results := []probeResult{
+		{candidate: candidate{network: tailscaleNetwork}, status: statusOK, installationID: "shared"},
+		{candidate: candidate{network: netbirdNetwork}, status: statusNoProxy, installationID: "shared"},
+	}
+	mergeInstallations(results)
+	if results[0].status != statusOK || results[0].state == viaNetBird {
+		t.Fatalf("a NetBird route table failure suppressed Tailscale: %+v", results[0])
 	}
 }
