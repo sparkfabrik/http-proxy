@@ -2697,7 +2697,7 @@ PY_TTY
     compatibility="$(sed -n '/^Compatibility:$/,/^$/p' <<<"${help}")"
     for alias in start-with-tailscale stop-tailscale tailscale-peers tailscale-status; do
         if ! grep -Eq "^  ${alias} +Old name for .*peers" <<<"${compatibility}" ||
-            [[ "${completion}" == *" ${alias}"* ]]; then
+            grep -E '^ *commands=' <<<"${completion}" | grep -qw -- "${alias}"; then
             error "help lost the compatibility command ${alias}, or completion still offers it"
             return 1
         fi

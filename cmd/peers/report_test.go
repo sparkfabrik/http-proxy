@@ -115,7 +115,7 @@ func TestRenderBothNetworks(t *testing.T) {
 	plain := r.render(now, false, false)
 	requireReportText(t, plain, "last cycle 14:45:41 (12s ago)", "daemon socket",
 		"5 saved devices of developer@example.com (saved 1m ago)", "✓ proxy",
-		"GL-MT6000, build-node, laptop, media-pc, travel-router: no proxy running (next check in 1m)",
+		"5 machines without a running proxy (next check in 1m) · --all lists them",
 		"build-node, dev-laptop, workstation: no proxy running (next check in 1m)",
 		"6 machines · 1 runs the proxy · nothing forwarded", "4 of your devices · 1 runs the proxy · nothing forwarded")
 	for _, hidden := range []string{"guest", "visitor", "Outside trust", "not contacted", "100.104.57.105", "· no proxy (retry 1m)", ".peers.example.com", ".netbird.example.com", "\x1b"} {
@@ -123,16 +123,16 @@ func TestRenderBothNetworks(t *testing.T) {
 			t.Errorf("default report contains %q:\n%s", hidden, plain)
 		}
 	}
-	if strings.Count(plain, "MACHINE") != 2 || strings.Count(plain, noProxyHint) != 1 {
-		t.Errorf("expected two tables and one hint:\n%s", plain)
+	if strings.Count(plain, "MACHINE") != 2 || strings.Contains(plain, noProxyHint) {
+		t.Errorf("expected two tables and no hint:\n%s", plain)
 	}
 	all := r.render(now, false, true)
-	requireReportText(t, all, "100.104.57.105", "· no proxy (retry 1m)", "guest", "visitor", "belongs to another user · address is in both ranges", "not in the device snapshot")
+	requireReportText(t, all, noProxyHint, "100.104.57.105", "· no proxy (retry 1m)", "guest", "visitor", "belongs to another user · address is in both ranges", "not in the device snapshot")
 	if strings.Count(all, "Outside trust") != 2 || strings.Count(all, "MACHINE") != 4 {
 		t.Errorf("expected two additional tables:\n%s", all)
 	}
 	colored := r.render(now, true, false)
-	requireReportText(t, colored, "\x1b[32m✓ proxy\x1b[0m", "\x1b[2mGL-MT6000, ", "\x1b[1mMACHINE\x1b[0m")
+	requireReportText(t, colored, "\x1b[32m✓ proxy\x1b[0m", "\x1b[2m5 machines without a running proxy", "\x1b[1mMACHINE\x1b[0m")
 	t.Logf("\n%s", plain)
 }
 

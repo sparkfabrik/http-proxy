@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/sparkfabrik/http-proxy/pkg/netbird"
 	"github.com/sparkfabrik/http-proxy/pkg/tailscale"
@@ -60,7 +61,7 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		fmt.Fprintf(&b, "%s%senabled · trust: %s\n",
 			termfmt.OK.Render("●", color)+" "+termfmt.Header.Render(name, color), networkHeadingGap(name), cleanText(network.trustText(r.UpdatedAt)))
 		if network.Name == netbirdNetwork && network.SnapshotOwner != "" {
-			indent := strings.Repeat(" ", len("● ")+len("Tailscale")+2)
+			indent := strings.Repeat(" ", utf8.RuneCountInString("● ")+len("Tailscale")+2)
 			fmt.Fprintln(&b, indent+termfmt.Dim.Render("device list: "+snapshotLocation(), color))
 			fmt.Fprintln(&b, indent+termfmt.Dim.Render("added or removed a device? run on each machine: spark-http-proxy peers login netbird", color))
 		}
@@ -100,8 +101,14 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		if len(noProxy) != 0 {
 			slices.Sort(noProxy)
 			line := strings.Join(noProxy, ", ") + ": no proxy running"
+			if len(noProxy) > 3 {
+				line = fmt.Sprintf("%d machines without a running proxy", len(noProxy))
+			}
 			if !nextCheck.IsZero() {
 				line += " (next check in " + reportDuration(nextCheck.Sub(r.UpdatedAt)) + ")"
+			}
+			if len(noProxy) > 3 {
+				line += " · --all lists them"
 			}
 			fmt.Fprintln(&b, "  "+termfmt.Dim.Render(cleanText(line), color))
 		}
@@ -124,7 +131,7 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		for _, peer := range candidates {
 			switch state := peerStateLabel(peer); state {
 			case "no proxy":
-				hasNoProxy = true
+				hasNoProxy = hasNoProxy || all
 			case netbird.NotOnNetwork:
 				warningFixes = addFix(warningFixes, "Check NetBird on the saved device.")
 				warningFixes = addFix(warningFixes, snapshotFix)
