@@ -84,7 +84,8 @@ address inside the overlap of the two networks' address ranges is never probed o
 forwarded to while both networks are up on the host, whichever of them peer routing
 uses, because the operating system could carry the traffic over the other network.
 The proxy checks this on every cycle, from NetBird's reported range and Tailscale's
-fixed range, and the status report names every address it skipped and why. Probes and
+fixed range, withdraws any route already written to such an address, and names every
+address it skipped and why in the status report. Probes and
 forwarded requests go straight to the candidate's address, never through a redirect or
 a proxy. A
 candidate is then treated exactly as a Tailscale machine of the same user: it must
@@ -148,7 +149,8 @@ the user the owner of the connection where NetBird allows it.
 On a host where both VPNs run with overlapping ranges, as with NetBird's default
 range inside Tailscale's, the overlapping machines get no peer routing until one VPN is
 disconnected or the NetBird range is moved. A network with distinct ranges loses
-nothing.
+nothing. The check runs once per cycle, so a VPN that comes up between two cycles can
+carry traffic to an overlapping address until the next one.
 
 Machines on older versions of the proxy are still discovered, but without the
 installation identifier they cannot be recognised as the same machine across
