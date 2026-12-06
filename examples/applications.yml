@@ -16,6 +16,19 @@
 #   - HTTP_PROXY_DNS_TLDS=spark.loc,api.dev (supports specific domains)
 #   - HTTP_PROXY_DNS_TARGET_IP=127.0.0.1 (IP to resolve domains to)
 #
+# Peer routing settings belong to the proxy, not to the example containers.
+# Enable a network with spark-http-proxy peers enable tailscale or peers enable netbird.
+# - HTTP_PROXY_NETBIRD_ENABLED=false overrides the saved NetBird choice when set.
+# - HTTP_PROXY_NETBIRD_STATUS_MAX_AGE=10m limits the age of NetBird status.
+# - HTTP_PROXY_NETBIRD_ISSUER defaults to the management URL plus /oauth2.
+# - HTTP_PROXY_NETBIRD_CLIENT_ID=netbird-cli selects the device login client.
+# - HTTP_PROXY_NETBIRD_STATUS_FILE=/state/netbird-status.json is the service input.
+# - HTTP_PROXY_NETBIRD_SNAPSHOT_FILE=/state/netbird-snapshot.json is the snapshot path.
+#   Custom Compose setups must keep those paths aligned with their status writer and login.
+# - HTTP_PROXY_NETBIRD_ENABLED_ORIGIN is set by the CLI for discovery reports.
+# - HTTP_PROXY_HOST_UID and HTTP_PROXY_HOST_GID are set to the CLI caller's IDs.
+#   Set both when running Compose directly with host-owned state files.
+#
 # Access examples:
 #   - http://whoami-traefik.loc
 #   - http://whoami-virtual.loc

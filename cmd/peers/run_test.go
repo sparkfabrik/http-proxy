@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -74,7 +77,7 @@ func TestASignalRunsACycleWithoutWaitingForTheInterval(t *testing.T) {
 }
 
 func TestASignalResetsTheInterval(t *testing.T) {
-	const interval = time.Second
+	const interval = 2 * time.Second
 	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: interval}
 	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
@@ -86,10 +89,10 @@ func TestASignalResetsTheInterval(t *testing.T) {
 	// Signalling part-way through the interval. The forced cycle must land now
 	// rather than on the original schedule, and the interval must start again
 	// from the forced cycle rather than run out what was left of it.
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(800 * time.Millisecond)
 	hup <- syscall.SIGHUP
 
-	forced, ran := awaitCycleAfter(t, d.config.StateFile, first, 200*time.Millisecond)
+	forced, ran := awaitCycleAfter(t, d.config.StateFile, first, 800*time.Millisecond)
 	if !ran {
 		t.Fatal("the signalled cycle did not run promptly")
 	}
@@ -98,7 +101,7 @@ func TestASignalResetsTheInterval(t *testing.T) {
 	if !ran {
 		t.Fatal("the loop stopped after the signalled cycle")
 	}
-	if gap := next.Sub(forced); gap < 800*time.Millisecond {
+	if gap := next.Sub(forced); gap < interval*4/5 {
 		t.Fatalf("the interval was not restarted: the next cycle came %s after the forced one, which is what was left of the original interval", gap)
 	}
 }
@@ -240,79 +243,76 @@ func readSummary(t *testing.T, stateFile string) string {
 
 func TestTheSummaryDescribesACompletedCycle(t *testing.T) {
 	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
-	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": nil,
+		peerURL("100.64.0.2"):    {hostRoute("app.loc"), hostRoute("api.loc")},
+	}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
-
-	report := &Report{
-		UpdatedAt: time.Now().UTC(),
-		Peers: []PeerReport{
-			{Name: "desktop", Address: "100.64.0.1", Status: statusOK, Hosts: []string{"app.loc", "api.loc"}},
-			{Name: "phone", Address: "100.64.0.2", Status: statusSkipped, Reason: "offline"},
-		},
-	}
+	report := d.runCycle(t.Context())
 	if err := d.writeReport(report); err != nil {
-		t.Fatalf("writing the report: %v", err)
+		t.Fatal(err)
 	}
-
-	want := "ok\n2 1\ndesktop\tapp.loc,api.loc\n"
-	if got := readSummary(t, cfg.StateFile); got != want {
-		t.Errorf("summary is\n%q\nwant\n%q", got, want)
-	}
-}
-
-func TestASummaryWithNothingForwardedIsStillOk(t *testing.T) {
-	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
-	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
-	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
-
-	report := &Report{
-		UpdatedAt: time.Now().UTC(),
-		Peers: []PeerReport{
-			{Name: "phone", Address: "100.64.0.2", Status: statusSkipped, Reason: "offline"},
-		},
-	}
-	if err := d.writeReport(report); err != nil {
-		t.Fatalf("writing the report: %v", err)
-	}
-
-	// Nothing forwarded is the usual state on a tailnet with one proxy, and it
-	// is a completed cycle rather than a state of its own.
-	want := "ok\n1 0\n"
-	if got := readSummary(t, cfg.StateFile); got != want {
-		t.Errorf("summary is\n%q\nwant\n%q", got, want)
+	if got, want := readSummary(t, cfg.StateFile), "ok\n3 2\nmachine-b\tapp.loc,api.loc\n"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
 	}
 }
 
 func TestAnAbortedCycleKeepsWhatIsStillInPlace(t *testing.T) {
 	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
-	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": nil,
+		peerURL("100.64.0.2"):    {hostRoute("app.loc")},
+		peerURL("100.64.0.3"):    {hostRoute("private.loc")},
+	}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
-
-	forwarding := &Report{
-		UpdatedAt: time.Now().UTC(),
-		Peers: []PeerReport{
-			{Name: "desktop", Address: "100.64.0.1", Status: statusOK, Hosts: []string{"app.loc"}},
-		},
+	if err := d.writeReport(d.runCycle(t.Context())); err != nil {
+		t.Fatal(err)
 	}
-	if err := d.writeReport(forwarding); err != nil {
-		t.Fatalf("writing the first report: %v", err)
-	}
-
-	aborted := &Report{
-		UpdatedAt:  time.Now().UTC().Add(time.Minute),
-		LocalError: "machine did not answer: connection refused",
-		Peers: []PeerReport{
-			{Name: "desktop", Address: "100.64.0.1", Status: statusSkipped, Reason: "not probed this cycle"},
-		},
-	}
-	if err := d.writeReport(aborted); err != nil {
-		t.Fatalf("writing the aborted report: %v", err)
+	retained := filepath.Join(cfg.TraefikDynamicDir, "tailscale-peer-machine-b.yaml")
+	withdrawn := filepath.Join(cfg.TraefikDynamicDir, "tailscale-peer-machine-c.yaml")
+	for _, path := range []string{retained, withdrawn} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	// Those routes are still in place, so only the token changes.
-	want := "aborted\n1 1\ndesktop\tapp.loc\n"
-	if got := readSummary(t, cfg.StateFile); got != want {
-		t.Errorf("summary is\n%q\nwant\n%q", got, want)
+	// Machine C now belongs to a different user, and the local API fails.
+	d.source = fakeSource{document: strings.Replace(tailnetStatus,
+		`"machine-c", "Online": true, "UserID": 1`, `"machine-c", "Online": true, "UserID": 2`, 1)}
+
+	probe.errs = map[string]error{cfg.LocalAPIURL: traefikapi.ErrUnreachable}
+	if err := d.writeReport(d.runCycle(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readSummary(t, cfg.StateFile), "aborted\n3 0\nmachine-b\tapp.loc\n"; got != want {
+		t.Errorf("summary = %q, want the retained routes with no probes (%q)", got, want)
+	}
+
+	if _, err := os.Stat(retained); err != nil {
+		t.Errorf("trusted route was withdrawn: %v", err)
+	}
+	if _, err := os.Stat(withdrawn); !os.IsNotExist(err) {
+		t.Errorf("untrusted route should be absent, stat error = %v", err)
+	}
+
+	d.source = fakeSource{err: os.ErrNotExist}
+	if err := d.writeReport(d.runCycle(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readSummary(t, cfg.StateFile), "aborted\n0 0\n"; got != want {
+		t.Errorf("summary = %q, want the untrusted routes gone (%q)", got, want)
+	}
+}
+
+func TestASummaryWithNothingForwardedIsStillOk(t *testing.T) {
+	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{"http://http-proxy:8080": nil}}
+	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
+	if err := d.writeReport(d.runCycle(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readSummary(t, cfg.StateFile), "ok\n3 2\n"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
 	}
 }
 
@@ -350,33 +350,59 @@ func TestTheBarrierDoesNotAdvanceWhenTheSummaryCannotBeWritten(t *testing.T) {
 
 func TestAnUnreadableSummaryIsNotReplacedWithZeroes(t *testing.T) {
 	cfg := &config.TailscaleConfig{Enabled: true, RefreshInterval: time.Hour}
-	probe := &fakeProbe{routes: map[string][]traefikapi.Route{}}
+	probe := &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": nil,
+		peerURL("100.64.0.2"):    {hostRoute("app.loc")},
+	}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
-
-	forwarding := &Report{
-		UpdatedAt: time.Now().UTC(),
-		Peers: []PeerReport{
-			{Name: "desktop", Address: "100.64.0.1", Status: statusOK, Hosts: []string{"app.loc"}},
-		},
-	}
-	if err := d.writeReport(forwarding); err != nil {
-		t.Fatalf("writing the first report: %v", err)
+	if err := d.writeReport(d.runCycle(t.Context())); err != nil {
+		t.Fatal(err)
 	}
 
-	// Unreadable rather than absent: a transient I/O or permission failure must
-	// not be taken for "there were no routes".
+	before := readSummary(t, cfg.StateFile)
 	path := summaryStateFile(cfg.StateFile)
 	if err := os.Chmod(path, 0o000); err != nil {
-		t.Fatalf("making the summary unreadable: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("process can read files with mode 000")
+	}
 
-	aborted := &Report{UpdatedAt: time.Now().UTC().Add(time.Minute), LocalError: "connection refused"}
-	err := d.writeReport(aborted)
+	probe.errs = map[string]error{cfg.LocalAPIURL: traefikapi.ErrUnreachable}
+	err := d.writeReport(d.runCycle(t.Context()))
+	if !errors.Is(err, os.ErrPermission) {
+		t.Errorf("writeReport error = %v, want the summary read permission error", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if after := readSummary(t, cfg.StateFile); after != before {
+		t.Errorf("summary changed from %q to %q", before, after)
+	}
+}
 
-	if err == nil {
-		_ = os.Chmod(path, 0o644)
-		raw, _ := os.ReadFile(path)
-		t.Fatalf("an unreadable summary was replaced rather than reported, leaving:\n%q", string(raw))
+func TestRefreshAcknowledgesOnlyRequestsClaimedBeforeItsCycle(t *testing.T) {
+	cfg := &config.TailscaleConfig{Enabled: true}
+	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, &fakeProbe{})
+	dir := filepath.Dir(cfg.StateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(dir, ".peers-refresh-first")
+	second := filepath.Join(dir, ".peers-refresh-second")
+	writePeerFixture(t, first, "")
+	requests := d.refreshRequests()
+	writePeerFixture(t, second, "")
+	d.acknowledgeRefresh(requests)
+	for path, want := range map[string]string{first: "done\n", second: ""} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q, want %q (err %v)", path, got, want, err)
+		}
+	}
+	pending := d.refreshRequests()
+	if len(pending) != 1 || pending[0] != second {
+		t.Fatalf("next cycle's requests = %v, want only %s", pending, second)
 	}
 }

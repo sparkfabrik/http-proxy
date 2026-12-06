@@ -6,7 +6,7 @@ description: >-
   management server, the proxy saves the name and address of the peers that user
   owns and discards the token, and only peers matching that saved list are ever
   contacted. One discovery covers both networks.
-status: proposed
+status: accepted
 date: 2026-12-06
 ---
 
@@ -16,7 +16,7 @@ Date: 2026-12-06
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context
 

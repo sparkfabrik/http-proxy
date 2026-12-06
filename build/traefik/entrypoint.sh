@@ -15,6 +15,7 @@ TLS_CONFIG_TMP="${TLS_CONFIG_FILE}.$$.tmp"
 
 # Outside the tailscale-peer-*.yaml glob cleared below.
 DECLARATION_FILE="spark-http-proxy-declaration.yaml"
+INSTALLATION_ID_FILE="${DYNAMIC_DIR}/spark-http-proxy-installation-id"
 
 # Leaves no certificate referenced. Removing the last certificate lands here, and
 # without this the previous file survives, pointing at files that are gone.
@@ -141,21 +142,48 @@ EOF
 
 # Writes the middleware that identifies this proxy to other machines.
 write_proxy_declaration() {
-    cat > "${DYNAMIC_DIR}/${DECLARATION_FILE}" << 'EOF'
+    if [ ! -s "${INSTALLATION_ID_FILE}" ]; then
+        id_tmp=$(mktemp "${INSTALLATION_ID_FILE}.tmp.XXXXXX") || return 1
+        if ! cat /proc/sys/kernel/random/uuid > "${id_tmp}"; then
+            rm -f "${id_tmp}"
+            return 1
+        fi
+        # The link publishes the complete ID without replacing another writer's.
+        ln "${id_tmp}" "${INSTALLATION_ID_FILE}" 2>/dev/null || [ -s "${INSTALLATION_ID_FILE}" ] || {
+            rm -f "${id_tmp}"
+            return 1
+        }
+        rm -f "${id_tmp}"
+    fi
+    installation_id=$(cat "${INSTALLATION_ID_FILE}") || return 1
+    case "${installation_id}" in
+        ''|*[!0-9a-f-]*) return 1 ;;
+    esac
+
+    declaration_path="${DYNAMIC_DIR}/${DECLARATION_FILE}"
+    if ! cat > "${declaration_path}.$$.tmp" << EOF
 # Generated at startup, do not edit.
 http:
   middlewares:
     spark-http-proxy:
       headers:
         customResponseHeaders:
-          X-Spark-Http-Proxy: "1"
+          X-Spark-Http-Proxy: "${installation_id}"
 EOF
+    then
+        rm -f "${declaration_path}.$$.tmp"
+        return 1
+    fi
+    if ! mv "${declaration_path}.$$.tmp" "${declaration_path}"; then
+        rm -f "${declaration_path}.$$.tmp"
+        return 1
+    fi
     echo "Wrote proxy declaration to ${DYNAMIC_DIR}/${DECLARATION_FILE}"
 }
 
 # Removes the peer routes a previous run left behind when peer routing is off.
 remove_peer_config() {
-    if [ "${HTTP_PROXY_TAILSCALE_ENABLED}" = "true" ]; then
+    if [ "${HTTP_PROXY_TAILSCALE_ENABLED}" = "true" ] || [ "${HTTP_PROXY_NETBIRD_ENABLED}" = "true" ]; then
         return
     fi
 
@@ -177,14 +205,20 @@ if [ "${1:-}" = "--tls-only" ]; then
     exit $?
 fi
 
-# Declare this proxy to other machines
-write_proxy_declaration
+# Declare this proxy to other machines. Without a declaration other machines
+# simply do not adopt this one, so a failed write must not stop the proxy.
+if ! write_proxy_declaration; then
+    echo "Failed to write proxy declaration; other machines will not forward to this one" >&2
+fi
 
 # Generate TLS configuration from user certificates
 generate_tls_config
 
 # Remove peer routes left behind when peer routing is disabled
 remove_peer_config
+
+# Traefik uses proxy environment variables for backend connections.
+unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy
 
 # Start Traefik with the original arguments
 echo "Starting Traefik..."

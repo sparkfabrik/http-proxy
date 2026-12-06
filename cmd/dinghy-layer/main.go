@@ -23,6 +23,7 @@ import (
 	"github.com/sparkfabrik/http-proxy/pkg/config"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
 	"github.com/sparkfabrik/http-proxy/pkg/service"
+	"github.com/sparkfabrik/http-proxy/pkg/statefile"
 	"github.com/sparkfabrik/http-proxy/pkg/utils"
 	"gopkg.in/yaml.v3"
 )
@@ -101,6 +102,7 @@ type CompatibilityConfig struct {
 	HostsStateFile string
 	// HostsJSONFile is the same rows as JSON, for `hosts --json`.
 	HostsJSONFile string
+	stateOwner    statefile.Owner
 }
 
 // Validate checks if the configuration is valid
@@ -266,7 +268,7 @@ func (cl *CompatibilityLayer) writeHostsFile() error {
 		for _, row := range rows {
 			fmt.Fprintf(&b, "%s\t%s\t%s\t%s\n", row.hostname, row.container, row.directory, row.routing)
 		}
-		if err := writeFileAtomically(cl.config.HostsStateFile, []byte(b.String())); err != nil {
+		if err := cl.config.stateOwner.Write(cl.config.HostsStateFile, []byte(b.String()), ConfigFilePermissions); err != nil {
 			return err
 		}
 	}
@@ -290,38 +292,7 @@ func (cl *CompatibilityLayer) writeHostsFile() error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal the hosts entries: %w", err)
 	}
-	return writeFileAtomically(cl.config.HostsJSONFile, append(data, '\n'))
-}
-
-// writeFileAtomically writes through a temporary file and a rename.
-func writeFileAtomically(path string, data []byte) error {
-	// Created rather than named: the state directory is writable from the host,
-	// and a predictable name could already be a symlink to somewhere else.
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("failed to create a temporary file beside %s: %w", path, err)
-	}
-	temp := file.Name()
-
-	if err := file.Chmod(ConfigFilePermissions); err != nil {
-		file.Close()
-		os.Remove(temp)
-		return fmt.Errorf("failed to set the permissions of %s: %w", temp, err)
-	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		os.Remove(temp)
-		return fmt.Errorf("failed to write %s: %w", temp, err)
-	}
-	if err := file.Close(); err != nil {
-		os.Remove(temp)
-		return fmt.Errorf("failed to close %s: %w", temp, err)
-	}
-	if err := os.Rename(temp, path); err != nil {
-		os.Remove(temp)
-		return fmt.Errorf("failed to rename %s: %w", temp, err)
-	}
-	return nil
+	return cl.config.stateOwner.Write(cl.config.HostsJSONFile, append(data, '\n'), ConfigFilePermissions)
 }
 
 // containerDirectory: the compose working dir, else the first bind mount.
@@ -438,6 +409,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Invalid configuration: %v\n", err)
 		os.Exit(1)
 	}
+
+	owner, err := statefile.HostOwner()
+	if err == nil && !cfg.DryRun {
+		err = owner.HandBack("/state")
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Host state ownership: %v\n", err)
+		os.Exit(1)
+	}
+	cfg.stateOwner = owner
 
 	// Create handler
 	handler := NewCompatibilityLayer(cfg)

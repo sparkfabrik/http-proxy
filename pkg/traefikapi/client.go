@@ -26,6 +26,8 @@ const MiddlewaresPath = "/api/http/middlewares"
 // Port 30000 identifies a Traefik, not this proxy.
 const ProxyDeclarationName = "spark-http-proxy"
 
+const declarationHeader = "X-Spark-Http-Proxy"
+
 // PeerRouterPrefix names a forwarded router, its generated file and the
 // entrypoint's cleanup glob.
 const PeerRouterPrefix = "tailscale-peer-"
@@ -53,6 +55,9 @@ type Middleware struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
 	Status   string `json:"status"`
+	Headers  struct {
+		CustomResponseHeaders map[string]string `json:"customResponseHeaders"`
+	} `json:"headers"`
 }
 
 // Host is a hostname a rule claims, flagged when it is a pattern.
@@ -85,24 +90,68 @@ func New(httpClient *http.Client, baseURL string) *Client {
 
 // NewWithTimeout returns a client with its own HTTP client.
 func NewWithTimeout(baseURL string, timeout time.Duration) *Client {
-	return New(&http.Client{Timeout: timeout}, baseURL)
+	return New(&http.Client{
+		Timeout:   timeout,
+		Transport: directTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, baseURL)
 }
 
-// Declares reads the middlewares endpoint and reports whether the machine
-// identifies itself as this proxy.
+// A dedicated transport dials the API address without consulting proxy variables.
+var directTransport = &http.Transport{}
+
+// Declares reports whether the machine identifies itself as this proxy.
 func (c *Client) Declares(ctx context.Context) (bool, error) {
+	declared, _, err := c.Declaration(ctx)
+	return declared, err
+}
+
+// Declaration also returns the installation identifier, empty for an older proxy.
+func (c *Client) Declaration(ctx context.Context) (bool, string, error) {
+	info, err := c.PeerInfo(ctx)
+	return info.Declared, info.InstallationID, err
+}
+
+const SnapshotMiddlewareName = "spark-http-proxy-netbird-snapshot"
+const SnapshotHeader = "X-Spark-Http-Proxy-NetBird-Snapshot"
+
+type PeerMetadata struct {
+	Declared          bool
+	InstallationID    string
+	SnapshotCreatedAt time.Time
+}
+
+// PeerInfo reads the declaration and optional snapshot timestamp in one request.
+func (c *Client) PeerInfo(ctx context.Context) (PeerMetadata, error) {
 	var middlewares []Middleware
 	if err := c.get(ctx, MiddlewaresPath, &middlewares); err != nil {
-		return false, err
+		return PeerMetadata{}, err
 	}
-
+	var info PeerMetadata
 	for _, middleware := range middlewares {
 		name, _, _ := strings.Cut(middleware.Name, "@")
-		if name == ProxyDeclarationName && middleware.Provider == "file" && middleware.Status == "enabled" {
-			return true, nil
+		if middleware.Provider != "file" || middleware.Status != "enabled" {
+			continue
+		}
+		switch name {
+		case ProxyDeclarationName:
+			info.Declared = true
+			for header, value := range middleware.Headers.CustomResponseHeaders {
+				if strings.EqualFold(header, declarationHeader) && value != "1" {
+					info.InstallationID = value
+				}
+			}
+		case SnapshotMiddlewareName:
+			for header, value := range middleware.Headers.CustomResponseHeaders {
+				if strings.EqualFold(header, SnapshotHeader) {
+					info.SnapshotCreatedAt, _ = time.Parse(time.RFC3339Nano, value)
+				}
+			}
 		}
 	}
-	return false, nil
+	return info, nil
 }
 
 // Routers returns the HTTP routers the proxy reports, sorted by name.
@@ -142,7 +191,9 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 // Result is what a machine's routing table reduces to: the routes worth
 // forwarding, and the rules that were refused.
 type Result struct {
-	Routes []Route
+	InstallationID    string
+	SnapshotCreatedAt time.Time
+	Routes            []Route
 	// Rejected holds rules refused for not being host-constrained.
 	Rejected []string
 }

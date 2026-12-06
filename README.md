@@ -61,12 +61,11 @@ Simply add `VIRTUAL_HOST=myapp.local` to any container or use native Traefik lab
     - [Linux (systemd-resolved)](#linux-systemd-resolved)
     - [macOS](#macos)
     - [Manual Testing](#manual-testing)
-- [Tailnet Peer Routing](#tailnet-peer-routing)
-  - [What it does](#what-it-does)
-  - [Using it](#using-it)
-  - [Enabling it](#enabling-it)
-  - [macOS status document](#macos-status-document)
-  - [Seeing what was found](#seeing-what-was-found)
+- [Peer routing](#peer-routing)
+  - [How it works](#how-it-works)
+  - [What the proxy trusts](#what-the-proxy-trusts)
+  - [Enable and manage peer routing](#enable-and-manage-peer-routing)
+  - [Settings](#settings)
   - [What enabling it exposes](#what-enabling-it-exposes)
 - [Metrics & Monitoring](#metrics--monitoring)
   - [Grafana Dashboard](#grafana-dashboard)
@@ -78,7 +77,7 @@ Simply add `VIRTUAL_HOST=myapp.local` to any container or use native Traefik lab
 - 🌐 **Built-in DNS Server** - Resolves custom domains (`.loc`, `.dev`, etc.) to localhost, eliminating manual `/etc/hosts` editing
 - 🌍 **Dynamic Network Management** - Automatically joins Docker networks containing manageable containers for seamless routing
 - 🔐 **Automatic HTTPS Support** - Provides both HTTP and HTTPS routes with auto-generated certificates and mkcert integration for trusted local certificates
-- 🕸️ **Tailnet Peer Routing** - Optional: a hostname served by a container on one of your machines is reachable, under the same name, from your other machines on the same Tailscale tailnet
+- 🕸️ **Peer routing.** Reach containers on your other machines over Tailscale or NetBird.
 - 📊 **Monitoring Ready** - Optional Prometheus metrics and Grafana dashboards for traffic monitoring and performance analysis
 
 > **Note**: We thank the [codekitchen/dinghy-http-proxy](https://github.com/codekitchen/dinghy-http-proxy) project for the inspiration and for serving us well over the years. Spark HTTP Proxy includes a compatibility layer that supports the `VIRTUAL_HOST` and `VIRTUAL_PORT` environment variables from the original project, while providing enhanced functionality for broader use cases and improved maintainability.
@@ -169,8 +168,8 @@ are redacted by flag name (`--auth`, `--token`, `--password` and similar, bare o
 userinfo. A value passed some other way is printed as is.
 
 A remote host shows the machine and no directory: local paths are not published
-to the tailnet. A record whose container Docker no longer has is reported as
-such and the command fails. `hosts --json` prints the local records as JSON. Hostnames served by other machines are not in it; `tailscale-peers --json` carries those.
+to peers. A record whose container Docker no longer has is reported as
+such and the command fails. `hosts --json` prints the local records as JSON. Hostnames served by other machines are not in it; `peers status --json` carries those.
 
 Directories come from the compose working directory, or the first bind mount for a
 container started with `docker run`.
@@ -864,53 +863,15 @@ nslookup myapp.loc 127.0.0.1 19322
 curl --dns-servers 127.0.0.1:19322 http://myapp.loc
 ```
 
-## Tailnet Peer Routing
+## Peer routing
 
-A developer with more than one machine runs one proxy per machine, and each
-proxy only sees its own Docker socket. A container exposed as `app.loc` on the
-desktop does not exist as far as the laptop is concerned. Peer routing makes
-that hostname mean the same thing on every machine you own.
+Peer routing lets you reach containers on your other machines by the same hostname over Tailscale or NetBird. It is off by default. Each machine runs its own proxy and still resolves development domains to localhost.
 
-It is **off by default**, because it changes what a proxy answers for names it
-does not serve itself. Read [What enabling it exposes](#what-enabling-it-exposes)
-before turning it on.
+### How it works
 
-### What it does
+The local proxy serves its own containers first. If a hostname has no local route, the proxy can forward it to a peer that serves it. It keeps the HTTP `Host` header and uses HTTP for the hop inside the VPN. HTTPS terminates on the machine making the request. Install a certificate for each forwarded hostname on that machine, for example with `spark-http-proxy certs generate app.loc`.
 
-A fourth sidecar service asks the local Tailscale daemon which machines belong
-to your account and are online, reads each one's routing table from the Traefik
-API it already publishes on port 30000, and writes Traefik configuration
-forwarding any hostname it does not serve locally to `http://<peer>:80` with the
-`Host` header preserved.
-
-- **Nothing new is installed on the other machine.** Running the proxy there is
-  enough to be discoverable.
-- **DNS does not change.** Every machine still answers `127.0.0.1`, and the
-  local proxy decides whether a request is served here or forwarded.
-- **A local container always wins.** A hostname served locally is answered
-  locally and never forwarded, and the collision is reported.
-- **Encryption terminates locally**, with the certificates already installed on
-  the machine the browser is talking to. No certificate authority is shared
-  between machines, and the hop between machines travels inside WireGuard. The
-  consequence is that this machine needs a certificate covering a hostname it
-  does not itself serve. A wildcard covers one label level, so `*.spark.loc`
-  covers `app.spark.loc` but not `app.client.spark.loc`, and a forwarded
-  hostname outside the wildcard you hold produces a browser warning until you
-  run `spark-http-proxy certs generate` for it. Improving this is tracked in
-  [#118](https://github.com/sparkfabrik/http-proxy/issues/118).
-- **Only your own machines are used.** A machine is used when the Tailscale
-  status document says it belongs to the same account as this one. That check
-  runs on every cycle, over the same document whatever platform produced it, and
-  no setting turns it off or widens it.
-- **A forwarded hostname is never forwarded onward**, so two machines cannot
-  bounce a request between them.
-- **Only this proxy is adopted.** Port 30000 identifies a Traefik, and a tailnet
-  may carry an unrelated one. Every Spark HTTP Proxy publishes a declaration of
-  itself, and a machine whose declaration is absent contributes nothing. The
-  check fails closed, so **both machines need this version or newer before
-  anything is forwarded**.
-
-#### How a request finds the right machine
+#### Request path
 
 ```mermaid
 sequenceDiagram
@@ -930,7 +891,7 @@ sequenceDiagram
         PA->>CA: GET / (Host: app.loc)
         CA-->>PA: 200
     else no local container serves it
-        Note over PA,PB: plain HTTP inside the tailnet, Host header unchanged
+        Note over PA,PB: plain HTTP inside the VPN, Host header unchanged
         PA->>PB: GET / (Host: app.loc)
         PB->>CB: GET / (Host: app.loc)
         CB-->>PB: 200
@@ -940,312 +901,85 @@ sequenceDiagram
     PA-->>B: 200
 ```
 
-**Reading the diagram.** The browser always talks to its own machine's proxy, because DNS answers `127.0.0.1` for every name it handles, including names this machine knows nothing about. Solid arrows are requests, dashed arrows are responses. The `alt` block is the precedence rule: a local container answers when there is one, and only otherwise does the request leave the machine. The two notes mark the properties that are otherwise invisible: HTTPS terminates on the machine the browser is talking to, and the `Host` header crosses the tailnet unchanged, so the second machine's proxy performs the final match itself.
-
-#### How the routes get there
-
-The request path above reads configuration that a separate loop writes. They are different stories at different speeds, and conflating them is what makes the timing confusing.
+#### Discovery cycle
 
 ```mermaid
-graph TB
-    subgraph sources["Status document, one transport per platform"]
-        direction LR
-        sock["tailscaled unix socket<br/>Linux"]
-        file["status file written by the host<br/>macOS"]
-    end
-
-    own{"Same account,<br/>and online?"}
-    declares{"Declares itself<br/>as this proxy?"}
-    read["Read the machine's routing table"]
-    local{"Served by a local<br/>container?"}
-    write["Write tailscale-peer-machine.yaml"]
-    dyn[("Traefik dynamic directory")]
-    proxy["Local proxy, file provider"]
-
-    skipped(["skipped, with the reason"])
-    foreign(["not this proxy"])
-    collision(["local wins, collision reported"])
-
-    sources -->|"every cycle"| own
-    own -->|"no"| skipped
-    own -->|"yes"| declares
-    declares -->|"no"| foreign
-    declares -->|"yes"| read
-    read --> local
-    local -->|"yes"| collision
-    local -->|"no"| write
-    write --> dyn
-    dyn -.->|"watched, no restart"| proxy
-
-    classDef reject fill:#f6d6d6,stroke:#a33,color:#000
-    classDef accept fill:#d6f0d9,stroke:#1a7f37,color:#000
-    class skipped,foreign,collision reject
-    class write,dyn accept
-    style sources fill:#eef6ff,stroke:#1f6feb,color:#000
+flowchart LR
+    TS["Tailscale status"] --> Owner["Same Tailscale user"]
+    NB["NetBird status"] --> Match["Match name, IPv4 and management URL to snapshot"]
+    Owner --> Overlap["Skip addresses in overlapping VPN ranges"]
+    Match --> Overlap
+    Overlap --> Probe["Read declared peers' routing tables"]
+    Probe --> Routes["Write routes for hostnames served only by peers"]
+    Routes --> Traefik["Local Traefik file provider"]
 ```
 
-**Reading the diagram.** The blue group is the status document, and the single arrow leaving it means either transport feeds the same filter: the platform decides how the document arrives, never what it is checked against. Diamonds are decisions, red rounded boxes are the three ways a machine contributes nothing, and they are the three statuses `tailscale-peers` reports. Green is what gets written and where. The dotted edge is the seam with the diagram above: the cycle writes a file, the proxy watches the directory, and nothing restarts.
+One discovery cycle checks both networks. It contacts only devices that pass the network's trust check, and only adopts routing rules from proxies that declare themselves. It uses NetBird when it finds the same proxy installation over both VPNs. Only routes that a peer serves directly are eligible, which prevents forwarding loops.
 
-**How long it takes.** A hostname appearing on another machine becomes reachable on the next cycle, so up to a minute by default, and the same again for one to disappear after it stops being served. Change it with `HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL`. A cycle is one small request per due machine, so the cost is in how often the tailnet is swept rather than in the sweep itself.
+### What the proxy trusts
 
-### Using it
+- **Tailscale.** The current status must show an online device with the same Tailscale user ID as yours. The proxy uses the daemon socket when available and a host-written status file otherwise.
+- **NetBird.** On each machine, sign in once through the NetBird management server. The proxy saves a local snapshot of your devices and discards the login tokens. On every discovery cycle it requires the status and snapshot to identify the same management URL and the peer's DNS name and IPv4 address to match. Sign in again on each machine after adding or removing a device or after its address changes. The snapshot stays valid until replaced. Device names and addresses can be reassigned, so refresh it after removing a device.
 
-Start the proxy with peer routing on, the same way you would start it with
-monitoring:
+When both VPNs are up, addresses in the intersection of NetBird's reported IPv4 range and Tailscale's `100.64.0.0/10` range are skipped. The operating system could otherwise send the traffic over the wrong VPN. This applies even when peer routing is enabled for only one VPN. The report identifies the addresses that were skipped. If a network’s trust input fails, the proxy withdraws the affected routes, even during a local Traefik API outage.
+
+### Enable and manage peer routing
+
+Enable the VPN you use on each machine.
 
 ```bash
-spark-http-proxy start-with-tailscale
+spark-http-proxy peers enable tailscale
 ```
-
-Do the same on your other machine. Nothing else is configured: no peer list, no
-addresses, no changes to any project.
-
-**macOS needs no extra step.** The macOS Tailscale build exposes no unix socket
-a container can mount, so the host writes the status document instead. The CLI
-detects that by looking for the socket, installs a launchd agent that keeps the
-document current, and removes the agent when peer routing is stopped. The
-command is the same one:
 
 ```bash
-spark-http-proxy start-with-tailscale
+spark-http-proxy peers enable netbird
 ```
 
-To refresh the document yourself, or from your own scheduler:
+If the proxy is stopped, run `spark-http-proxy start` after enabling the network.
 
-```bash
-spark-http-proxy tailscale-status
-```
+Enabling a network checks its client and status before saving the setting. The first NetBird enable prompts for browser sign-in if the snapshot is missing. Both networks can be enabled. For each network, an explicit environment variable overrides the saved choice for that invocation. The status shows which setting the running service used.
 
-**See what was found.** This reports the proxy's most recent cycle rather than
-going looking itself:
+| Command                                              | What it does                                                                                                                                       |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `peers` or `peers status`                            | Shows forwarding, exclusions, warnings and hostname collisions from the last cycle. When the proxy is stopped, the report is marked as historical. |
+| `peers status --all` or `peers status --json`        | Lists uncontacted peers or prints the report as JSON. Combine the flags for the full JSON report.                                                  |
+| `peers enable tailscale` or `peers enable netbird`   | Saves the choice and applies it if the proxy is running.                                                                                           |
+| `peers disable tailscale` or `peers disable netbird` | Saves the choice and stops forwarding over that VPN.                                                                                               |
+| `peers login netbird`                                | Replaces the snapshot after browser sign-in and local-device ownership verification.                                                               |
+| `peers refresh`                                      | Writes fresh host status, signals discovery, and waits for that cycle's report.                                                                    |
 
-```console
-$ spark-http-proxy tailscale-peers
-Tailnet peers, from the cycle at 2026-01-02T09:15:04Z
-Source: socket, tailnet status produced at 2026-01-02T09:15:04Z
+The old `start-with-tailscale`, `stop-tailscale`, `tailscale-peers`, and `tailscale-status` names remain available. On Linux, a systemd user timer writes host status every 30 seconds. On macOS, a launchd agent writes it every 30 seconds when NetBird is enabled. With Tailscale alone, the launchd interval defaults to five minutes. Both writers check installed clients so discovery can detect overlap. Disable both networks before uninstalling to remove the scheduler.
 
-PROXY
-  MACHINE    ADDRESS       HOSTNAMES
-  machine-a  100.100.0.11  app.loc, api.loc
+### Settings
 
-EXCLUDED
-  MACHINE    ADDRESS       STATUS
-  machine-b  100.100.0.12  answered, but does not declare itself as this proxy
-  phone      100.100.0.32  offline
-  router     100.100.0.20  connection refused
-  tv         100.100.0.31  offline
+Run `spark-http-proxy show-config` to see the resolved settings and host paths.
 
+| Variable                                        | Default                                    | Meaning                                                                                                            |
+| ----------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `HTTP_PROXY_TAILSCALE_ENABLED`                  | `false`                                    | Overrides the saved Tailscale choice for the current run.                                                          |
+| `HTTP_PROXY_TAILSCALE_SOURCE`                   | Detected                                   | Uses `socket` if the daemon socket exists and `file` otherwise.                                                    |
+| `HTTP_PROXY_TAILSCALE_SOCKET`                   | `/var/run/tailscale/tailscaled.sock`       | Daemon socket used by the socket source.                                                                           |
+| `HTTP_PROXY_TAILSCALE_STATUS_FILE`              | `/state/tailscale-status.json`             | Container path for file-based Tailscale status.                                                                    |
+| `HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE`           | `10m`                                      | Maximum age of Tailscale status read from a file.                                                                  |
+| `HTTP_PROXY_TAILSCALE_AGENT_PATH`               | Host `PATH` plus system and Homebrew paths | Search path for both scheduled host writers.                                                                       |
+| `HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL`         | `60s`                                      | Discovery interval for both VPNs.                                                                                  |
+| `HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT`          | `30s`                                      | How long `peers refresh` waits for its report.                                                                     |
+| `HTTP_PROXY_NETBIRD_ENABLED`                    | `false`                                    | Overrides the saved NetBird choice for the current run.                                                            |
+| `HTTP_PROXY_NETBIRD_STATUS_MAX_AGE`             | `10m`                                      | Maximum age of the host-written NetBird status.                                                                    |
+| `HTTP_PROXY_NETBIRD_ISSUER`                     | Management URL plus `/oauth2`              | HTTPS issuer for device login.                                                                                     |
+| `HTTP_PROXY_NETBIRD_CLIENT_ID`                  | `netbird-cli`                              | OAuth client ID for device login.                                                                                  |
+| `HTTP_PROXY_NETBIRD_STATUS_FILE`                | `/state/netbird-status.json`               | Service input for custom Compose setups. The stock CLI writes the default file.                                    |
+| `HTTP_PROXY_NETBIRD_SNAPSHOT_FILE`              | `/state/netbird-snapshot.json`             | Service input and login output for custom Compose setups. The stock CLI expects the default file.                  |
+| `HTTP_PROXY_NETBIRD_ENABLED_ORIGIN`             | Set by the CLI                             | Records where the effective NetBird setting came from for the report.                                              |
+| `HTTP_PROXY_HOST_UID` and `HTTP_PROXY_HOST_GID` | The CLI caller's IDs                       | Ownership of service-written state files. Set both explicitly if you run Compose directly and want host ownership. |
 
-5 machines, 1 running this proxy forwarding 2 hostnames, 4 excluded.
-```
-
-Most rows on a real tailnet are phones, routers and televisions. They are
-expected, not a fault. Add `--json` for the same information machine-readably.
-
-**Do not wait for the next cycle.** Discovery polls every 60 seconds by default,
-so a container started on another machine takes up to a minute to become
-reachable. This runs a cycle now instead:
-
-```console
-$ spark-http-proxy tailscale-peers --refresh
-Tailnet peers, from the cycle at 2026-01-02T09:16:58Z
-Source: socket, tailnet status produced at 2026-01-02T09:16:58Z
-
-PROXY
-  MACHINE    ADDRESS       HOSTNAMES
-  machine-a  100.100.0.11  app.loc, api.loc, new-thing.loc
-
-EXCLUDED
-  MACHINE    ADDRESS       STATUS
-  machine-b  100.100.0.12  answered, but does not declare itself as this proxy
-  phone      100.100.0.32  offline
-  router     100.100.0.20  connection refused
-  tv         100.100.0.31  offline
-
-
-5 machines, 1 running this proxy forwarding 3 hostnames, 4 excluded.
-```
-
-It waits for the cycle to finish and prints its report, so what you see is the
-result of that cycle rather than the one before it. If the cycle does not
-complete in time it says so and exits non-zero, rather than printing the
-previous report as though it were fresh.
-
-**On macOS it refreshes the status document first.** The machine list there comes
-from a document the host writes every five minutes, so a forced cycle that only
-re-read it would find fresh routes from machines already known while missing a
-machine that came online two minutes ago. Rewriting the document first makes the
-command mean the same thing on both platforms.
-
-**HTTPS needs a certificate on this machine.** TLS terminates on the machine the
-browser is talking to, so the peer's certificate is never presented and never
-matters. What matters is whether this machine holds a certificate covering the
-forwarded hostname.
-
-When it does not, Traefik serves its default certificate and the browser refuses:
-
-```console
-$ curl https://macos.test.spark.loc/
-* SSL: no alternative certificate subject name matches target hostname 'macos.test.spark.loc'
-*   subject: CN=TRAEFIK DEFAULT CERT
-```
-
-The fix is the usual command, run on the machine doing the reaching:
-
-```bash
-spark-http-proxy certs generate 'macos.test.spark.loc'
-```
-
-**A wildcard covers exactly one label, which is the part that surprises people.**
-Holding `*.spark.loc` is not enough for `macos.test.spark.loc`, because that name
-has an extra label. Observed against a machine holding `*.spark.loc`:
-
-| Hostname               | Certificate served |
-| ---------------------- | ------------------ |
-| `test123.spark.loc`    | `*.spark.loc`      |
-| `a.b.spark.loc`        | Traefik's default  |
-| `macos.test.spark.loc` | Traefik's default  |
-
-So a nested name needs either its own certificate or a wildcard at its own level,
-`*.test.spark.loc`, which then covers every name directly under it.
-
-**Turn it off again** without stopping the proxy:
-
-```bash
-spark-http-proxy stop-tailscale
-```
-
-That stops **this machine forwarding to others**. Every hostname it was forwarding is withdrawn immediately and the machine keeps serving its own containers.
-
-It does not withdraw this machine from the tailnet. Its proxy still runs, still publishes the declaration that says what it is, and still answers for its own containers, so your other machines keep discovering and reaching it. To stop that, stop the proxy itself or close the ports.
-
-**The choice is remembered.** `start-with-tailscale` records it and `stop-tailscale` clears it, so `restart`, `upgrade` and a later `tailscale-peers` in any shell see the same state. The monitoring stack is recorded the same way by `start-with-metrics` and `stop-metrics`, in `~/.local/spark/http-proxy/optional-stacks`.
-
-An explicit `HTTP_PROXY_TAILSCALE_ENABLED` or `HTTP_PROXY_METRICS_ENABLED` wins where it is set, for CI and other non-interactive callers, then the recorded choice, then off. A stack already running when nothing is recorded is recorded on the next command, so upgrading does not turn it off.
-
-### Enabling it
-
-```bash
-HTTP_PROXY_TAILSCALE_ENABLED=true spark-http-proxy start
-```
-
-Do the same on the other machine, and their hostnames become mutually reachable.
-Disabling it and restarting removes every forwarded hostname.
-
-| Variable                                | Default                              | Meaning                                                                                                                              |
-| --------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `HTTP_PROXY_TAILSCALE_ENABLED`          | `false`                              | Turns the behaviour on                                                                                                               |
-| `HTTP_PROXY_TAILSCALE_SOURCE`           | detected                             | Where the tailnet status document comes from: `socket` or `file`. Detected from whether the daemon socket exists; set it to override |
-| `HTTP_PROXY_TAILSCALE_REFRESH_INTERVAL` | `60s`                                | How often peers are re-read                                                                                                          |
-| `HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE`   | `10m`                                | How old a host-written status document may be before it is treated as no document                                                    |
-| `HTTP_PROXY_TAILSCALE_SOCKET`           | `/var/run/tailscale/tailscaled.sock` | The daemon socket, for the `socket` source                                                                                           |
-| `HTTP_PROXY_TAILSCALE_STATUS_FILE`      | `/state/tailscale-status.json`       | The status document, for the `file` source                                                                                           |
-| `HTTP_PROXY_TAILSCALE_AGENT_PATH`       | standard system and Homebrew paths   | The `PATH` the macOS refresh agent runs with, for a Tailscale client installed somewhere else                                        |
-| `HTTP_PROXY_TAILSCALE_REFRESH_TIMEOUT`  | `30s`                                | How long `tailscale-peers --refresh` waits for the cycle before reporting that it did not complete                                   |
-
-Discovery is polling, so a container appearing on another machine takes up to
-one interval to become reachable. The interval is paced for a background daemon:
-the trigger is a person starting a container elsewhere, not a request waiting.
-
-### macOS status document
-
-The macOS Tailscale build exposes no unix socket a container can mount, so the
-status document is produced on the host instead. It is the same document, read
-by the same filter: this is the same discovery over a different transport, not a
-weaker mode.
-
-```bash
-spark-http-proxy start-with-tailscale
-```
-
-The source is detected rather than configured: the CLI uses the daemon socket
-when it is present and the host-written document when it is not, so macOS needs
-no flag and cannot be started against a socket it does not have.
-
-Keeping the document current is a launchd agent,
-`com.sparkfabrik.http-proxy.tailscale-status`, installed with peer routing and
-removed by `stop-tailscale`, `clean` and `destroy`. It runs
-`spark-http-proxy tailscale-status` every half of the staleness tolerance, so 5
-minutes by default, and writes only failures to
-`~/.local/spark/http-proxy/state/tailscale-status.log`. Setting the tolerance
-below 2 minutes leaves no interval that can keep up, so the agent is not
-installed and the CLI says so.
-
-Run the refresh yourself with:
-
-```bash
-spark-http-proxy tailscale-status
-```
-
-A document older than
-`HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE`, 10 minutes by default, is treated as no
-document rather than as an empty tailnet, so a machine that stops refreshing it
-withdraws its peers instead of forwarding to machines that may have gone away.
-That tolerance is deliberately separate from the refresh interval: how fresh the
-document must be depends on how often the host writes it, not on how often peers
-are polled. The command
-finds the Tailscale client on `PATH` first and inside the application bundle
-second, which is where it lives on macOS.
-
-On macOS, disable peer routing with `stop-tailscale` before removing the proxy
-itself: an agent left behind points at a binary that is gone, and launchd keeps
-reporting it.
-
-`spark-http-proxy` creates that directory, owner only, before starting the stack. Starting the containers with `docker compose` directly instead leaves the service to create it as root, so create it yourself first if you do that.
-
-The document and the report both live in `~/.local/spark/http-proxy/state`. That
-directory is a **trust input**: the document in it decides which machines traffic
-is forwarded to, so it is created readable and writable by its owner alone. Keep
-it that way.
-
-### Seeing what was found
-
-```bash
-spark-http-proxy tailscale-peers
-spark-http-proxy tailscale-peers --json
-```
-
-Every machine discovery considered is listed, including the ones that gave
-nothing, with the reason:
-
-The rows are grouped, the useful ones first, and a group holding no machine is
-not shown at all:
-
-| Group      | Holds                                                          | Statuses in `--json`                                   |
-| ---------- | -------------------------------------------------------------- | ------------------------------------------------------ |
-| `PROXY`    | machines running this proxy, and the hostnames they contribute | `ok`                                                   |
-| `EXCLUDED` | everything else, with the reason in the `STATUS` column        | `unreachable`, `no proxy`, `not this proxy`, `skipped` |
-
-The group says what the status used to say in a column of its own, so
-`--json` remains the place to read the status token itself. Column widths are
-computed per group, and rows stay alphabetical within one.
-
-Most machines on a tailnet are phones, routers and televisions, so the
-`EXCLUDED` group is the ordinary case rather than a fault. The command
-reports the proxy's most recent cycle rather than performing discovery of its
-own, so it cannot disagree with what the proxy is doing, and it still answers
-when the proxy is stopped, saying that what it shows is not current.
+The host state directory is `~/.local/spark/http-proxy/state`. The CLI creates it with mode `0700`. The VPN status files and NetBird snapshot use mode `0600`. Keep the directory private because these files determine where the proxy forwards traffic.
 
 ### What enabling it exposes
 
-- **Your local development containers become reachable from your other
-  devices.** Those containers usually have no authentication of any kind. This
-  is the point of the feature, and it is worth being deliberate about.
-- **The proxy's ports are published on all interfaces**, so 80, 443 and 30000
-  are reachable from any network the machine is on, not only from the tailnet.
-  That is true today, before enabling anything here, but this feature makes it
-  load-bearing. Narrow it by binding the published ports to the tailnet address,
-  by editing the `ports:` entries in your compose file, or by firewalling them.
-- **A machine is adopted only if it declares itself as this proxy**, so an
-  unrelated Traefik on the tailnet is not treated as a source of routes. The
-  declaration is not a secret and not an authentication mechanism: anything that
-  can reach port 30000 can publish one. It separates this proxy from other
-  software, not trusted machines from untrusted ones. What limits forwarding to
-  your own machines is the Tailscale account check.
-- **The route registry is an unauthenticated read-only API.** Port 30000 is the
-  Traefik API, and any device that can reach it can enumerate the project
-  hostnames this machine serves. It discloses hostnames and routing rules, not
-  request contents.
+Forwarding lets your other devices reach development containers, which often have no authentication. The proxy publishes ports 80, 443 and 30000 on all interfaces by default. You can limit access through Compose port bindings or a firewall. Port 30000 exposes Traefik's unauthenticated route API, including project hostnames and rules. The proxy declaration identifies the software. Tailscale ownership and the NetBird snapshot determine which peers your proxy contacts.
+
+See [Peer routing troubleshooting](docs/peer-routing-troubleshooting.md) for hidden NetBird peers, outdated snapshots, overlapping ranges and device login errors.
 
 ## Metrics & Monitoring
 
