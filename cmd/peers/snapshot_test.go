@@ -31,7 +31,7 @@ func TestSnapshotWarningsNameOnlyTrustedAdoptedPeers(t *testing.T) {
 		return result, err
 	}
 	report := d.runCycle(t.Context())
-	wantWarnings := []string{"at least 90 days old", "not on the network", "saved IP differs", "! newer snapshot elsewhere"}
+	wantWarnings := []string{"at least 90 days old", "not on the network", "saved IP differs", "machine-b has a newer device list than this machine."}
 	text := report.Render()
 	for _, want := range wantWarnings {
 		if !strings.Contains(text, want) {

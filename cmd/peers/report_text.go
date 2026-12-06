@@ -154,6 +154,7 @@ func (r *Report) render(now time.Time, color, all bool) string {
 				warningFixes = addFix(warningFixes, peer.Fix)
 			case "proxy", "forwarding", viaNetBird:
 				if peer.newerSnapshot {
+					warnings = append(warnings, shortName(peer.Name, suffix)+" has a newer device list than this machine.")
 					warningFixes = addFix(warningFixes, snapshotFix)
 				}
 			default:
@@ -269,9 +270,6 @@ func peerState(peer PeerReport, cycle time.Time) (termfmt.Style, string) {
 	state := peerStateLabel(peer)
 	switch state {
 	case "forwarding", "proxy":
-		if peer.newerSnapshot {
-			return termfmt.Warning, "! newer snapshot elsewhere (" + state + ")"
-		}
 		return termfmt.OK, "✓ " + state
 	case "no proxy":
 		if wait := peer.RetryAt.Sub(cycle); wait > 0 {

@@ -116,7 +116,7 @@ func (r *Report) networkStatus(network NetworkReport, noun string) (termfmt.Styl
 		if style == termfmt.Error && problemFix == "" {
 			problemFix = peer.Fix
 		}
-		warning = warning || style == termfmt.Warning || style == termfmt.Error || len(peer.RejectedRules) != 0
+		warning = warning || style == termfmt.Warning || style == termfmt.Error || len(peer.RejectedRules) != 0 || peer.newerSnapshot
 	}
 	for _, entry := range r.Warnings {
 		warning = warning || network.Name == netbirdNetwork && entry.Peer == ""
