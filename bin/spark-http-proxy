@@ -1208,10 +1208,12 @@ network_label() {
 
 # The saved choice does not apply while an environment variable overrides it.
 warn_peer_override() {
-  local variable="HTTP_PROXY_TAILSCALE_ENABLED"
-  [[ "$1" == "netbird" ]] && variable="HTTP_PROXY_NETBIRD_ENABLED"
-  if [[ -n "${!variable:-}" ]]; then
-    log_warning "${variable}=${!variable} overrides the saved choice in this shell"
+  local variable="HTTP_PROXY_TAILSCALE_ENABLED" value="${TAILSCALE_OVERRIDE}"
+  if [[ "$1" == "netbird" ]]; then
+    variable="HTTP_PROXY_NETBIRD_ENABLED" value="${NETBIRD_OVERRIDE}"
+  fi
+  if [[ -n "${value}" ]]; then
+    log_warning "${variable}=${value} overrides the saved choice in this shell"
   fi
 }
 
