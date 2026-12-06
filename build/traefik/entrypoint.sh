@@ -205,10 +205,10 @@ if [ "${1:-}" = "--tls-only" ]; then
     exit $?
 fi
 
-# Declare this proxy to other machines
+# Declare this proxy to other machines. Without a declaration other machines
+# simply do not adopt this one, so a failed write must not stop the proxy.
 if ! write_proxy_declaration; then
-    echo "Failed to write proxy declaration" >&2
-    exit 1
+    echo "Failed to write proxy declaration; other machines will not forward to this one" >&2
 fi
 
 # Generate TLS configuration from user certificates
