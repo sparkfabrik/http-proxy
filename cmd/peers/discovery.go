@@ -31,8 +31,8 @@ const (
 
 	probeTimeout = 2 * time.Second
 
-	// maxProbeBackoff caps the wait, which runs 1, 2, 4, 8 then 15 minutes.
-	maxProbeBackoff = 15 * time.Minute
+	// maxProbeBackoff caps the exponential wait for a failed peer probe.
+	maxProbeBackoff = time.Hour
 
 	// Traefik has to read the dynamic directory.
 	configFilePermissions = 0644
@@ -277,7 +277,12 @@ func (d *discovery) discover(ctx context.Context) ([]candidate, *tailscale.Statu
 			id: peer.ID, network: tailscaleNetwork, name: peer.Name, address: peer.Address,
 			skipReason: peer.SkipReason,
 		}
-		if peer.SkipReason == tailscale.SkipOffline || peer.SkipReason == tailscale.SkipNoAddress {
+		if isMobilePeerOS(peer.OS) {
+			if peer.SkipReason == tailscale.SkipOtherUser {
+				c.untrustedReason = peer.SkipReason
+			}
+			c.skipReason, c.skipState = mobileDevice, mobileDevice
+		} else if peer.SkipReason == tailscale.SkipOffline || peer.SkipReason == tailscale.SkipNoAddress {
 			c.fix = "Check tailscale status on that device and run tailscale up if disconnected."
 		}
 		candidates = append(candidates, c)
@@ -400,12 +405,12 @@ func (d *discovery) recordFailure(c candidate, err error) string {
 
 // backoff doubles the interval per consecutive failure, up to a ceiling.
 func backoff(interval time.Duration, failures int) time.Duration {
-	delay := interval
+	delay := min(interval, maxProbeBackoff)
 	for range failures - 1 {
-		delay *= 2
-		if delay >= maxProbeBackoff {
+		if delay >= maxProbeBackoff/2 {
 			return maxProbeBackoff
 		}
+		delay *= 2
 	}
 	return delay
 }
@@ -715,7 +720,7 @@ func (d *discovery) writeSummary(report *Report) error {
 	var machines strings.Builder
 	for _, network := range report.Networks {
 		for _, peer := range network.Peers {
-			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork {
+			if peer.State == viaNetBird || peer.State == netbird.NotOnNetwork || peer.State == mobileDevice {
 				continue
 			}
 			considered++

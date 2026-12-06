@@ -59,18 +59,45 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		fmt.Fprintf(&b, "%s%senabled · trust: %s\n",
 			termfmt.OK.Render("●", color)+" "+termfmt.Header.Render(name, color), networkHeadingGap(name), cleanText(network.trustText(r.UpdatedAt)))
 
-		var candidates, others []PeerReport
+		var candidates, others, mobile []PeerReport
 		for _, peer := range network.Peers {
 			switch {
 			case peer.outsideTrust():
 				others = append(others, peer)
+			case peer.State == mobileDevice:
+				mobile = append(mobile, peer)
 			case peer.Reason != "not probed this cycle" || len(peer.Hosts) != 0:
 				candidates = append(candidates, peer)
 			}
 		}
 		suffix := sharedDNSSuffix(candidates)
-		if len(candidates) != 0 {
-			b.WriteString(peerTable(candidates, suffix, r.UpdatedAt, color, false))
+		var rows []PeerReport
+		var noProxy []string
+		var nextCheck time.Time
+		for _, peer := range candidates {
+			if !all && peerStateLabel(peer) == "no proxy" {
+				noProxy = append(noProxy, shortName(peer.Name, suffix))
+				if peer.RetryAt.After(r.UpdatedAt) && (nextCheck.IsZero() || peer.RetryAt.Before(nextCheck)) {
+					nextCheck = peer.RetryAt
+				}
+			} else {
+				rows = append(rows, peer)
+			}
+		}
+		if all {
+			rows = append(rows, mobile...)
+			suffix = sharedDNSSuffix(rows)
+		}
+		if len(rows) != 0 {
+			b.WriteString(peerTable(rows, suffix, r.UpdatedAt, color, false))
+		}
+		if len(noProxy) != 0 {
+			slices.Sort(noProxy)
+			line := strings.Join(noProxy, ", ") + ": no proxy running"
+			if !nextCheck.IsZero() {
+				line += " (next check in " + reportDuration(nextCheck.Sub(r.UpdatedAt)) + ")"
+			}
+			fmt.Fprintln(&b, "  "+termfmt.Dim.Render(cleanText(line), color))
 		}
 		if network.SourceError == "" && r.LocalError == "" {
 			fmt.Fprintln(&b, "  "+renderSummary(network.Name, candidates))
@@ -226,7 +253,7 @@ func peerState(peer PeerReport, cycle time.Time) (termfmt.Style, string) {
 			state += " (retry " + reportDuration(wait) + ")"
 		}
 		return termfmt.Dim, "· " + state
-	case viaNetBird:
+	case viaNetBird, mobileDevice:
 		return termfmt.Dim, "· " + state
 	case netbird.SavedIPDiffers, netbird.NotOnNetwork, overlapState:
 		return termfmt.Warning, "! " + state
@@ -243,7 +270,7 @@ func peerStateLabel(peer PeerReport) string {
 		return "proxy"
 	}
 	switch peer.State {
-	case netbird.SavedIPDiffers, netbird.NotOnNetwork, overlapState, viaNetBird:
+	case netbird.SavedIPDiffers, netbird.NotOnNetwork, overlapState, viaNetBird, mobileDevice:
 		return peer.State
 	}
 	switch peer.Status {

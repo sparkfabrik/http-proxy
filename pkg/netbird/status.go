@@ -130,6 +130,7 @@ type Device struct {
 	// display name. Compare DNS names case-insensitively without a final dot.
 	Name string `json:"name"`
 	IP   string `json:"ip"`
+	OS   string `json:"os,omitempty"`
 }
 
 func ReadSnapshot(path string) (*Snapshot, error) {
@@ -213,6 +214,7 @@ type Match struct {
 	Name    string
 	Address string
 	State   string
+	OS      string
 }
 
 // MatchPeers compares the management URL exactly, then compares each peer
@@ -221,10 +223,14 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 	if s.ManagementURL != status.Management.URL {
 		return nil, ErrServerMismatch
 	}
-	saved := make(map[string]netip.Addr, len(s.Devices))
+	type savedDevice struct {
+		address netip.Addr
+		os      string
+	}
+	saved := make(map[string]savedDevice, len(s.Devices))
 	for _, device := range s.Devices {
 		if addr, ok := ipv4(device.IP); ok {
-			saved[dnsName(device.Name)] = addr
+			saved[dnsName(device.Name)] = savedDevice{address: addr, os: device.OS}
 		}
 	}
 
@@ -236,11 +242,12 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 		if !ok {
 			continue
 		}
-		match := Match{Name: name, Address: addr.String()}
-		switch expected, ok := saved[name]; {
+		expected, ok := saved[name]
+		match := Match{Name: name, Address: addr.String(), OS: expected.os}
+		switch {
 		case !ok:
 			match.State = NotSaved
-		case expected != addr:
+		case expected.address != addr:
 			match.State = SavedIPDiffers
 		}
 		matches = append(matches, match)
@@ -248,9 +255,9 @@ func (s *Snapshot) MatchPeers(status *Status) ([]Match, error) {
 	}
 
 	local, _ := netip.ParsePrefix(status.IP)
-	for name, addr := range saved {
-		if !seen[name] && addr != local.Addr() {
-			matches = append(matches, Match{Name: name, Address: addr.String(), State: NotOnNetwork})
+	for name, device := range saved {
+		if !seen[name] && device.address != local.Addr() {
+			matches = append(matches, Match{Name: name, Address: device.address.String(), State: NotOnNetwork, OS: device.os})
 		}
 	}
 	return matches, nil

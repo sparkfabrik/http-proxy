@@ -431,8 +431,14 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 	if got := backoff(interval, 3); got != 40*time.Second {
 		t.Errorf("backoff after three failures = %s, want 40s", got)
 	}
-	if got := backoff(interval, 30); got != maxProbeBackoff {
-		t.Errorf("backoff after thirty failures = %s, want %s", got, maxProbeBackoff)
+	if got := backoff(time.Minute, 6); got != 32*time.Minute {
+		t.Errorf("backoff after six failures = %s, want 32m", got)
+	}
+	if got := backoff(interval, 30); got != time.Hour {
+		t.Errorf("backoff after thirty failures = %s, want 1h", got)
+	}
+	if got := backoff(2*time.Hour, 1); got != time.Hour {
+		t.Errorf("initial backoff with a two-hour discovery interval = %s, want 1h", got)
 	}
 }
 

@@ -153,6 +153,7 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 	for {
 		var requested []string
 		if forced {
+			clear(d.states)
 			requested = d.refreshRequests()
 		}
 		report := d.runCycle(ctx)
@@ -163,9 +164,7 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 		}
 
 		// A cycle that read nothing locally probed nothing, so it is retried
-		// before the interval rather than after it. A forced cycle does not
-		// clear the backoff: the signal does not fix whatever is failing, and a
-		// cycle that succeeds clears it anyway.
+		// before the interval rather than after it.
 		var wait time.Duration
 		wait, retry = nextWait(report.LocalError != "", retry, d.config.RefreshInterval)
 

@@ -116,6 +116,7 @@ func (l *login) ownedDevices(ctx context.Context, management *url.URL, token str
 		Name   string `json:"dns_label"`
 		IP     string `json:"ip"`
 		UserID string `json:"user_id"`
+		OS     string `json:"os"`
 	}
 	if _, err := l.request(ctx, "NetBird peers", management.JoinPath("api/peers"), nil, token, &peers); err != nil {
 		return netbird.Snapshot{}, nil, err
@@ -139,7 +140,7 @@ func (l *login) ownedDevices(ctx context.Context, management *url.URL, token str
 		if !addr.Is4() {
 			continue
 		}
-		device := netbird.Device{Name: peer.Name, IP: addr.String()}
+		device := netbird.Device{Name: peer.Name, IP: addr.String(), OS: strings.TrimSpace(peer.OS)}
 		snapshot.Devices = append(snapshot.Devices, device)
 		if addr == local {
 			localOwned = true

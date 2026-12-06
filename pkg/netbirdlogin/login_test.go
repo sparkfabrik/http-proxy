@@ -33,8 +33,8 @@ const (
 )
 
 const ownedPeers = `[
-	{"dns_label":"local.example.test","ip":"10.12.0.1","user_id":"user-a"},
-	{"dns_label":"laptop.example.test","ip":"::ffff:10.12.0.2","user_id":"user-a"},
+	{"dns_label":"local.example.test","ip":"10.12.0.1","user_id":"user-a","os":"Linux 6.12"},
+	{"dns_label":"laptop.example.test","ip":"::ffff:10.12.0.2","user_id":"user-a","os":"tvOS 18.0"},
 	{"dns_label":"other-user.example.test","ip":"10.12.0.3","user_id":"user-b"},
 	{"dns_label":"ipv6.example.test","ip":"2001:db8::1","user_id":"user-a"}
 ]`
@@ -161,7 +161,8 @@ func TestLoginSavesOnlyOwnedIPv4DevicesAndDiscardsTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDevices := []netbird.Device{
-		{Name: "laptop.example.test", IP: "10.12.0.2"}, {Name: "local.example.test", IP: "10.12.0.1"},
+		{Name: "laptop.example.test", IP: "10.12.0.2", OS: "tvOS 18.0"},
+		{Name: "local.example.test", IP: "10.12.0.1", OS: "Linux 6.12"},
 	}
 	if snapshot.Owner != "owner@example.test" || snapshot.UserID != "user-a" || snapshot.ManagementURL != server.URL ||
 		snapshot.CreatedAt.IsZero() || !reflect.DeepEqual(snapshot.Devices, wantDevices) {

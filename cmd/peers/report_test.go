@@ -71,7 +71,7 @@ func TestRenderBothNetworks(t *testing.T) {
 			Peers: []PeerReport{
 				proxy("arch-desktop.peers.example.com", "100.126.69.71"),
 				noProxy("GL-MT6000.peers.example.com", "100.104.57.105"),
-				noProxy("build-node.peers.example.com", "100.110.0.13"),
+				{Name: "build-node.peers.example.com", Address: "100.110.0.13", Status: statusUnreachable, RetryAt: cycle.Add(40 * time.Minute)},
 				noProxy("laptop.peers.example.com", "100.110.0.14"),
 				noProxy("media-pc.peers.example.com", "100.110.0.15"),
 				noProxy("travel-router.peers.example.com", "100.110.0.16"),
@@ -92,9 +92,11 @@ func TestRenderBothNetworks(t *testing.T) {
 	now := cycle.Add(12 * time.Second)
 	plain := r.render(now, false, false)
 	requireReportText(t, plain, "last cycle 14:45:41 (12s ago)", "daemon socket",
-		"5 saved devices of developer@example.com (saved 1m ago)", "✓ proxy", "· no proxy (retry 1m)",
+		"5 saved devices of developer@example.com (saved 1m ago)", "✓ proxy",
+		"GL-MT6000, build-node, laptop, media-pc, travel-router: no proxy running (next check in 1m)",
+		"build-node, dev-laptop, workstation: no proxy running (next check in 1m)",
 		"6 machines · 1 runs the proxy · nothing forwarded", "4 of your devices · 1 runs the proxy · nothing forwarded")
-	for _, hidden := range []string{"guest", "visitor", "Outside trust", "not contacted", ".peers.example.com", ".netbird.example.com", "\x1b"} {
+	for _, hidden := range []string{"guest", "visitor", "Outside trust", "not contacted", "100.104.57.105", "· no proxy (retry 1m)", ".peers.example.com", ".netbird.example.com", "\x1b"} {
 		if strings.Contains(plain, hidden) {
 			t.Errorf("default report contains %q:\n%s", hidden, plain)
 		}
@@ -103,12 +105,12 @@ func TestRenderBothNetworks(t *testing.T) {
 		t.Errorf("expected two tables and one hint:\n%s", plain)
 	}
 	all := r.render(now, false, true)
-	requireReportText(t, all, "guest", "visitor", "belongs to another user · address is in both ranges", "not in the device snapshot")
+	requireReportText(t, all, "100.104.57.105", "· no proxy (retry 1m)", "guest", "visitor", "belongs to another user · address is in both ranges", "not in the device snapshot")
 	if strings.Count(all, "Outside trust") != 2 || strings.Count(all, "MACHINE") != 4 {
 		t.Errorf("expected two additional tables:\n%s", all)
 	}
 	colored := r.render(now, true, false)
-	requireReportText(t, colored, "\x1b[32m✓ proxy\x1b[0m", "\x1b[2m· no proxy (retry 1m)\x1b[0m", "\x1b[1mMACHINE\x1b[0m")
+	requireReportText(t, colored, "\x1b[32m✓ proxy\x1b[0m", "\x1b[2mGL-MT6000, ", "\x1b[1mMACHINE\x1b[0m")
 	t.Logf("\n%s", plain)
 }
 
@@ -135,7 +137,7 @@ func TestRenderRowStatesAndCollisions(t *testing.T) {
 		{Name: "phone", Status: statusSkipped, Reason: "no IPv4 tailnet address", Fix: tailscaleStatusFix},
 	}, Collisions: []Collision{{Host: "shared.loc", ServedBy: "local", AlsoOn: "laptop"}}}
 	plain := r.Render()
-	requireReportText(t, plain, "✓ forwarding", "· no proxy", "✗ no IPv4 tailnet address", tailscaleStatusFix,
+	requireReportText(t, plain, "✓ forwarding", "desktop: no proxy running", "✗ no IPv4 tailnet address", tailscaleStatusFix,
 		"shared.loc is served by local, and also offered by laptop",
 		"3 machines · 1 runs the proxy · 1 hostname forwarded")
 	if strings.Contains(plain, "(retry") {
