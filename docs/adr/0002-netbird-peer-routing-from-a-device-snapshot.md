@@ -80,10 +80,11 @@ status lists it with the same name and address as a saved entry, and the status
 points at the same management server as the snapshot. No other peer is contacted. A
 status document or snapshot that is missing, unreadable, stale or for another server
 yields no candidate, and the routes NetBird produced are withdrawn rather than kept. An
-address that both networks list for different machines is not used, and when both
-networks are enabled and their address ranges overlap, NetBird peer routing does not
-start and the status report says why, because the operating system could carry a probe
-over the wrong network. Probes and
+address inside the overlap of the two networks' address ranges is never probed or
+forwarded to while both networks are up on the host, whichever of them peer routing
+uses, because the operating system could carry the traffic over the other network.
+The proxy checks this on every cycle, from NetBird's reported range and Tailscale's
+fixed range, and the status report names every address it skipped and why. Probes and
 forwarded requests go straight to the candidate's address, never through a redirect or
 a proxy. A
 candidate is then treated exactly as a Tailscale machine of the same user: it must
@@ -105,8 +106,8 @@ resolved once across both. The proxy's declaration carries an identifier of its
 installation, so a machine reached over both networks is counted once and reached
 over a fixed choice of network, NetBird first.
 
-Configuring NetBird policies, refreshing the snapshot without a new sign-in, and
-reading NetBird's daemon socket are outside this decision.
+Configuring NetBird policies, refreshing the snapshot without a new sign-in, reading
+NetBird's daemon socket, and other VPNs on the host are outside this decision.
 
 ## Consequences
 
@@ -143,6 +144,11 @@ A user whose NetBird connection was started by root, or another user, gets a sta
 without peer details. Peer routing over NetBird depends on reading that detail, so the
 proxy has to tell a hidden peer list apart from an empty one, and explain how to make
 the user the owner of the connection where NetBird allows it.
+
+On a host where both VPNs run with overlapping ranges, as with NetBird's default
+range inside Tailscale's, the overlapping machines get no peer routing until one VPN is
+disconnected or the NetBird range is moved. A network with distinct ranges loses
+nothing.
 
 Machines on older versions of the proxy are still discovered, but without the
 installation identifier they cannot be recognised as the same machine across
