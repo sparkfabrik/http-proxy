@@ -22,6 +22,8 @@ COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/dns-server /usr/lo
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/join-networks /usr/local/bin/join-networks
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/dinghy-layer /usr/local/bin/dinghy-layer
 COPY --from=builder /go/src/github.com/sparkfabrik/http-proxy/peers /usr/local/bin/peers
+# Compose files from before the rename start the service under its old name.
+RUN ln -s peers /usr/local/bin/tailscale-peers
 
 # Save git version information to a file
 RUN echo "${GIT_VERSION}" > /.version

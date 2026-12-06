@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -23,7 +24,7 @@ func main() {
 	defer stop()
 
 	switch {
-	case len(os.Args) == 2 && os.Args[1] == "serve":
+	case len(os.Args) == 2 && os.Args[1] == "serve", startedByOldName(os.Args):
 		serve(ctx)
 	case len(os.Args) == 3 && os.Args[1] == "login" && os.Args[2] == "netbird":
 		cfg := config.LoadNetBird()
@@ -180,4 +181,10 @@ func run(ctx context.Context, d *discovery, hup <-chan os.Signal) {
 			forced = false
 		}
 	}
+}
+
+// startedByOldName reports a start from a compose file written before the
+// binary was renamed, which runs it as tailscale-peers with no arguments.
+func startedByOldName(args []string) bool {
+	return len(args) == 1 && filepath.Base(args[0]) == "tailscale-peers"
 }
