@@ -79,9 +79,13 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		}
 		suffix := sharedDNSSuffix(candidates)
 		var rows []PeerReport
-		var noProxy []string
+		var noProxy, offline []string
 		var nextCheck time.Time
 		for _, peer := range candidates {
+			if !all && peerStateLabel(peer) == netbird.Offline {
+				offline = append(offline, shortName(peer.Name, suffix))
+				continue
+			}
 			if !all && peerStateLabel(peer) == "no proxy" {
 				noProxy = append(noProxy, shortName(peer.Name, suffix))
 				if peer.RetryAt.After(r.UpdatedAt) && (nextCheck.IsZero() || peer.RetryAt.Before(nextCheck)) {
@@ -97,6 +101,14 @@ func (r *Report) render(now time.Time, color, all bool) string {
 		}
 		if len(rows) != 0 {
 			b.WriteString(peerTable(rows, suffix, r.UpdatedAt, color, false))
+		}
+		if len(offline) != 0 {
+			slices.Sort(offline)
+			line := strings.Join(offline, ", ") + ": offline on NetBird"
+			if len(offline) > 3 {
+				line = fmt.Sprintf("%d devices offline on NetBird · --all lists them", len(offline))
+			}
+			fmt.Fprintln(&b, "  "+termfmt.Dim.Render(cleanText(line), color))
 		}
 		if len(noProxy) != 0 {
 			slices.Sort(noProxy)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/sparkfabrik/http-proxy/pkg/netbird"
 	"strings"
 	"testing"
 	"time"
@@ -185,5 +186,24 @@ func requireReportText(t *testing.T, report string, values ...string) {
 		if !strings.Contains(report, value) {
 			t.Errorf("report lacks %q:\n%s", value, report)
 		}
+	}
+}
+
+func TestOfflineDevicesCollapseIntoOneLine(t *testing.T) {
+	cycle := time.Date(2026, 12, 6, 14, 45, 41, 0, time.UTC)
+	r := Report{UpdatedAt: cycle, Networks: []NetworkReport{
+		{Name: tailscaleNetwork},
+		{Name: netbirdNetwork, Enabled: true, SnapshotOwner: "developer@example.com", SnapshotCreatedAt: cycle, snapshotDevices: 3,
+			Peers: []PeerReport{
+				{Name: "laptop.netbird.example.com", Address: "10.250.0.2", Status: statusSkipped, State: netbird.Offline, Reason: netbird.Offline},
+				{Name: "tablet.netbird.example.com", Address: "10.250.0.3", Status: statusSkipped, State: netbird.Offline, Reason: netbird.Offline},
+			}},
+	}}
+	plain := r.render(cycle, false, false)
+	if !strings.Contains(plain, "laptop, tablet: offline on NetBird") || strings.Contains(plain, "MACHINE") {
+		t.Errorf("offline devices were not collapsed into one line:\n%s", plain)
+	}
+	if all := r.render(cycle, false, true); !strings.Contains(all, "· offline on NetBird") {
+		t.Errorf("--all lost the offline rows:\n%s", all)
 	}
 }
