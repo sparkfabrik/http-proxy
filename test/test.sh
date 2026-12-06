@@ -1843,7 +1843,7 @@ test_self_update_applies_the_update() {
     total=$((total + 1))
     # The literal source text is the point, so the single quotes are deliberate.
     # shellcheck disable=SC2016
-    if awk '/^self_update\(\) \{/,/^\}/' bin/spark-http-proxy | grep -q 'exec "\${SCRIPT_PATH}" upgrade'; then
+    if awk '/^self_update\(\) \{/,/^\}/' bin/spark-http-proxy | grep -q 'exec env HTTP_PROXY_SKIP_SELF_UPDATE=1 "\${SCRIPT_PATH}" upgrade'; then
         success "self-update execs the updated script rather than continuing"
         passed=$((passed + 1))
     else
@@ -1912,6 +1912,25 @@ test_self_update_applies_the_update() {
         passed=$((passed + 1))
     else
         error "upgrade was never reached, exit ${rc}: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    # upgrade updates the CLI first, then runs once in the updated script.
+    (
+        cd "${root}/push" || exit 1
+        echo "probe 2" >.self-update-probe
+        git commit -qam "probe 2" && git push -q origin HEAD 2>/dev/null
+    )
+    rc=0
+    out="$(cd "${root}/work" && env PATH="${stub}:${PATH}" HOME="${root}/home" \
+        timeout 120 bin/spark-http-proxy upgrade </dev/null 2>&1)" || rc=$?
+
+    total=$((total + 1))
+    if [ "${rc}" -eq 0 ] && echo "${out}" | grep -q "Updated:" &&
+        [ "$(echo "${out}" | grep -c "Upgrading HTTP Proxy images")" -eq 1 ]; then
+        success "upgrade updates the CLI first and upgrades the images once"
+        passed=$((passed + 1))
+    else
+        error "upgrade did not update the CLI and then the images once, exit ${rc}: $(echo "${out}" | tr '\n' ' ')"
     fi
 
     # And an unchanged repository upgrades nothing.
