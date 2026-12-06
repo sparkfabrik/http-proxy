@@ -1171,6 +1171,10 @@ peers_enable() {
   fi
   record_stack "${network}" || return 1
   apply_peer_choice || return 1
+  log_success "Peer routing over ${network} enabled"
+  if ! is_running http-proxy; then
+    log_info "The proxy is stopped; start it with: ${0} start"
+  fi
   show_peer_choices
 }
 
@@ -1178,6 +1182,7 @@ peers_disable() {
   local network="$1"
   record_stack "${network}" false || return 1
   apply_peer_choice || return 1
+  log_success "Peer routing over ${network} disabled"
   show_peer_choices
 }
 

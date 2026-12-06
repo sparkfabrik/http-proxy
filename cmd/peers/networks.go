@@ -161,7 +161,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 					skipReason: match.State, skipState: match.State,
 				}
 				switch match.State {
-				case netbird.SavedIPDiffers, netbird.NotSaved:
+				case netbird.SavedIPDiffers:
 					c.fix = "Run spark-http-proxy peers login netbird to update your device snapshot."
 				case netbird.NotOnNetwork:
 					c.fix = "Check NetBird on the saved device or run spark-http-proxy peers login netbird to update your device snapshot."

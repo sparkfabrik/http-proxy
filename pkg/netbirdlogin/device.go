@@ -100,6 +100,9 @@ func printVerification(out io.Writer, device deviceAuthorization) error {
 	if _, err := httpsURL(link); err != nil {
 		return errors.New("NetBird verification URL must be HTTPS")
 	}
+	if _, err := fmt.Fprintln(out, "Sign in to save the list of your devices:"); err != nil {
+		return errors.New("could not print the NetBird login link")
+	}
 	var err error
 	if device.CompleteURI != "" {
 		_, err = fmt.Fprintln(out, link)

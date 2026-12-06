@@ -813,7 +813,7 @@ func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 			network = &r.Networks[1]
 		}
 		network.Peers = append(network.Peers, peer)
-		if !peer.Contacted && peer.State != netbird.NotOnNetwork {
+		if !peer.Contacted && peer.RetryAt.IsZero() && peer.State != netbird.NotOnNetwork {
 			network.NotContacted++
 		}
 	}

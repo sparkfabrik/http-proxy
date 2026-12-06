@@ -174,7 +174,7 @@ func TestLoginSavesOnlyOwnedIPv4DevicesAndDiscardsTokens(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o600 {
 		t.Errorf("snapshot mode = %o, want 0600", got)
 	}
-	wantOutput := server.URL + "/verify?code=START-123\n✓ owner@example.test: 1 other devices saved\n  laptop.example.test (10.12.0.2)\n"
+	wantOutput := "Sign in to save the list of your devices:\n" + server.URL + "/verify?code=START-123\n✓ owner@example.test: 1 other devices saved\n  laptop.example.test (10.12.0.2)\n"
 	if out.String() != wantOutput {
 		t.Errorf("unexpected login output")
 	}
@@ -225,7 +225,7 @@ func TestLoginHonorsSlowDownAndPrintsVerificationCode(t *testing.T) {
 	if !reflect.DeepEqual(waits, want) {
 		t.Errorf("poll intervals = %v, want %v", waits, want)
 	}
-	if !strings.HasPrefix(out.String(), server.URL+"/verify\nCode: START-123\n") {
+	if !strings.HasPrefix(out.String(), "Sign in to save the list of your devices:\n"+server.URL+"/verify\nCode: START-123\n") {
 		t.Error("login did not print the verification link and separate code")
 	}
 }
