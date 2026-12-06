@@ -2592,12 +2592,26 @@ Peer routing: 1 machine forwarding 2 hostnames.
   Over HTTPS each needs a certificate here, for example:
     spark-http-proxy certs generate 'app.loc'
 REPORT
-    cp "${PEERS_BRIEF_FILE}" "${TAILSCALE_RENDERED_FILE}"
+    cat >"${TAILSCALE_RENDERED_FILE}" <<'REPORT'
+Peer routing · last cycle 14:45:41 (0s ago)
+
+● Tailscale  enabled · trust: same Tailscale user · daemon socket
+  MACHINE  ADDRESS     STATE         HOSTNAMES
+  desktop  100.64.0.2  ✓ forwarding  app.loc, api.loc
+  1 machine · 1 runs the proxy · 2 hostnames forwarded
+
+  Over HTTPS each needs a certificate here, for example:
+    spark-http-proxy certs generate 'app.loc'
+REPORT
+    printf '\033[32mTerminal detail\033[0m\n' >"${PEERS_COLOR_FILE}"
+    printf '\033[32mTerminal summary\033[0m\n' >"${PEERS_BRIEF_COLOR_FILE}"
+    printf "All peers\n" >"${PEERS_ALL_FILE}"
+    printf '{"view":"contacted"}\n' >"${PEERS_CONTACTED_JSON}"
     local summary detail command
     summary="$(show_peers_summary)"
     detail="$(peers_status)"
     if [[ "${summary}" != "$(cat "${PEERS_BRIEF_FILE}")" ||
-        "${summary}" != *"desktop  app.loc, api.loc"* || "${detail}" != *"desktop  app.loc, api.loc"* ]]; then
+        "${summary}" != *"desktop  app.loc, api.loc"* || "${detail}" != *"✓ forwarding  app.loc, api.loc"* ]]; then
         error "status did not print the service-rendered forwarding machines and hostnames"
         return 1
     fi
@@ -2608,6 +2622,39 @@ REPORT
     fi
     if ! bash -c 'spark-http-proxy() { [[ "$#" -eq 3 && "$*" == "certs generate app.loc" ]]; }; '"${command}"; then
         error "the certificate example is not pasteable"
+        return 1
+    fi
+
+    if ! python3 - "${defs}" <<'PY_TTY'
+import os
+import pty
+import subprocess
+import sys
+
+def run(command, no_color):
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    if no_color:
+        env["NO_COLOR"] = ""
+    master, slave = pty.openpty()
+    try:
+        subprocess.run(["bash", "-c", '. "$1"; is_running() { return 0; }; "$2" "${@:3}"',
+                        "bash", sys.argv[1], *command],
+                       stdout=slave, env=env, check=True)
+        return os.read(master, 8192)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+for command, marker in [(["peers_status"], b"Terminal detail"),
+                        (["show_peers_summary"], b"Terminal summary")]:
+    assert b"\x1b[32m" + marker in run(command, False)
+    assert b"\x1b" not in run(command, True)
+assert run(["peers_status", "--all"], False).strip() == b"All peers"
+assert run(["peers_status", "--json"], False).strip() == b'{"view":"contacted"}'
+PY_TTY
+    then
+        error "terminal reports did not honor NO_COLOR, --all or --json"
         return 1
     fi
 

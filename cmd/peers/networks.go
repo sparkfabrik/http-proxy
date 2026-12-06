@@ -35,6 +35,7 @@ type NetworkReport struct {
 	SnapshotAge       string       `json:"snapshotAge,omitempty"`
 	NotContacted      int          `json:"notContacted"`
 	Peers             []PeerReport `json:"peers"`
+	snapshotDevices   int
 }
 
 func (d *discovery) newReport() *Report {
@@ -129,6 +130,9 @@ func skipOverlappingCandidates(candidates []candidate, ts *tailscale.Status, tsE
 		default:
 			continue
 		}
+		if peer.skipReason == tailscale.SkipOtherUser || peer.skipState == netbird.NotSaved || peer.skipState == statusSkipped {
+			c.untrustedReason = peer.skipReason
+		}
 		c.skipState = overlapState
 	}
 }
@@ -141,6 +145,7 @@ func (d *discovery) netbirdCandidates(status *netbird.Status, statusErr error, r
 	if snapshot != nil {
 		report.SnapshotCreatedAt = snapshot.CreatedAt
 		report.SnapshotOwner = snapshot.Owner
+		report.snapshotDevices = len(snapshot.Devices)
 		report.SnapshotAge = now.Sub(snapshot.CreatedAt).Round(time.Second).String()
 	}
 

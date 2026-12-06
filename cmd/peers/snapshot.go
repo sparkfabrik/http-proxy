@@ -15,10 +15,11 @@ import (
 const snapshotFix = "Run spark-http-proxy peers login netbird to update your device snapshot."
 
 type PeerWarning struct {
-	Peer    string `json:"peer,omitempty"`
-	Address string `json:"address,omitempty"`
-	Message string `json:"message"`
-	Fix     string `json:"fix"`
+	Peer      string `json:"peer,omitempty"`
+	Address   string `json:"address,omitempty"`
+	Message   string `json:"message"`
+	Fix       string `json:"fix"`
+	untrusted bool
 }
 
 func (d *discovery) publishSnapshot(created time.Time) error {
@@ -49,8 +50,8 @@ func (r *Report) snapshotWarnings(results []probeResult) {
 	for _, result := range results {
 		switch {
 		case result.skipState == overlapState:
-			// The range warning is also available without --all.
-			r.Warnings = append(r.Warnings, PeerWarning{Peer: result.name, Address: result.address, Message: overlapState + ". " + result.skipReason, Fix: result.fix})
+			// Keep overlap details in the JSON report.
+			r.Warnings = append(r.Warnings, PeerWarning{Peer: result.name, Address: result.address, Message: overlapState + ". " + result.skipReason, Fix: result.fix, untrusted: result.untrustedReason != ""})
 		case result.network == netbirdNetwork && (result.skipState == netbird.NotOnNetwork || result.skipState == netbird.SavedIPDiffers):
 			r.Warnings = append(r.Warnings, PeerWarning{Peer: result.name, Address: result.address, Message: result.skipState, Fix: snapshotFix})
 		case haveSnapshot && result.status == statusOK && result.snapshotCreatedAt.After(nb.SnapshotCreatedAt):

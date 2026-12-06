@@ -129,8 +129,8 @@ func TestBothNetworksShareOwnershipAndReportTrust(t *testing.T) {
 			t.Errorf("peer %+v, want state %q", p, tc.state)
 		}
 	}
-	out := saved.Render()
-	for _, want := range []string{"tailscale", "netbird", "Snapshot for Paolo", "Peers not contacted: 2", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (netbird)", "machine-b (tailscale)"} {
+	out := report.Render()
+	for _, want := range []string{"Tailscale", "NetBird", "saved devices of Paolo", "3 of your devices", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (netbird)", "machine-b (tailscale)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
@@ -187,6 +187,7 @@ func TestOverlapUsesBothStatusesEvenWithOneRoutingNetworkDisabled(t *testing.T) 
 			tsStatus := `{"BackendState":"Running","Self":{"UserID":1},
 				"Peer":{
 					"overlap":{"HostName":"inside","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.2"]},
+					"other-user":{"HostName":"other-user","Online":true,"UserID":2,"TailscaleIPs":["100.64.0.11"]},
 					"outside":{"HostName":"outside","Online":true,"UserID":1,"TailscaleIPs":["100.64.0.32"]}
 				}}`
 			cfg := &config.TailscaleConfig{Enabled: disabled != tailscaleNetwork}
@@ -213,6 +214,10 @@ func TestOverlapUsesBothStatusesEvenWithOneRoutingNetworkDisabled(t *testing.T) 
 				if peer.State != overlapState || !strings.Contains(peer.Reason, "100.64.0.0/28") || peer.Fix == "" {
 					t.Errorf("Tailscale overlap result = %+v", peer)
 				}
+				if strings.Contains(report.Render(), "other-user") || slices.Contains(probe.calls, peerURL("100.64.0.11")) {
+					t.Errorf("untrusted overlapping peer reached the default view or was probed: %v", probe.calls)
+				}
+				requireReportText(t, report.render(report.UpdatedAt, false, true), "other-user", "belongs to another user · address is in both")
 				if !slices.Contains(probe.calls, peerURL("100.64.0.32")) {
 					t.Errorf("non-overlapping Tailscale peer was skipped: %v", probe.calls)
 				}
@@ -373,10 +378,9 @@ func TestUnknownNetBirdRangeWithdrawsTailscaleRoutesInsideCGNAT(t *testing.T) {
 				}
 				return
 			}
-			rendered := report.contactedOnly()
 			if !os.IsNotExist(err) || peer.Contacted || slices.Contains(probe.calls, peerURL("100.64.0.2")) ||
 				peer.State != overlapState || !strings.Contains(peer.Reason, "NetBird's IPv4 range is unknown") ||
-				peer.Fix == "" || !strings.Contains(rendered.Render(), tt.want) {
+				peer.Fix == "" || !strings.Contains(report.Render(), tt.want) {
 				t.Errorf("Tailscale did not fail closed: peer %+v, calls %v, route stat %v", peer, probe.calls, err)
 			}
 		})

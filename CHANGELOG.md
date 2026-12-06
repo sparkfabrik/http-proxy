@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `peers status` shows one table per VPN with short machine names, accurate counts, and colour on terminals. ([#182](https://github.com/sparkfabrik/http-proxy/issues/182))
 - The old Tailscale commands remain compatibility names for the `peers` commands. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
 - Peer probes connect directly and refuse redirects. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
 - The proxy writes state files with the host user’s ownership. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))

@@ -123,6 +123,17 @@ func TestTheCompletedFileHoldsTheTimestampAndNothingElse(t *testing.T) {
 	if got, want := string(raw), written.Format(time.RFC3339Nano); got != want {
 		t.Errorf("the completed file holds %q, the CLI expects exactly %q", got, want)
 	}
+	for _, pair := range [][2]string{{".txt", "-color.txt"}, {"-brief", "-brief-color"}} {
+		for _, suffix := range pair {
+			data, err := os.ReadFile(derivedStateFile(cfg.StateFile, suffix))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := strings.Contains(string(data), "\x1b["), suffix == pair[1]; got != want {
+				t.Errorf("unexpected colour in %s: %q", suffix, data)
+			}
+		}
+	}
 }
 
 func TestTheCompletedFileDoesNotAdvanceWhenAnEarlierWriteFails(t *testing.T) {

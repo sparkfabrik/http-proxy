@@ -171,6 +171,8 @@ NETBIRD_STATUS_FILE="${STATE_DIR}/netbird-status.json"
 NETBIRD_SNAPSHOT_FILE="${STATE_DIR}/netbird-snapshot.json"
 TAILSCALE_STATE_FILE="${STATE_DIR}/tailscale-peers.json"
 TAILSCALE_RENDERED_FILE="${STATE_DIR}/tailscale-peers.txt"
+PEERS_COLOR_FILE="${STATE_DIR}/tailscale-peers-color.txt"
+PEERS_BRIEF_COLOR_FILE="${STATE_DIR}/tailscale-peers-brief-color"
 PEERS_BRIEF_FILE="${STATE_DIR}/tailscale-peers-brief"
 PEERS_ALL_FILE="${STATE_DIR}/tailscale-peers-all.txt"
 PEERS_CONTACTED_JSON="${STATE_DIR}/tailscale-peers-contacted.json"
@@ -1246,6 +1248,10 @@ show_peer_choices() {
   printf '  NetBird: %s (from %s)\n' "${NETBIRD_ENABLED}" "${NETBIRD_ENABLED_ORIGIN}"
 }
 
+peers_use_color() {
+  [[ -t 1 && -z "${NO_COLOR+x}" ]]
+}
+
 peers_status() {
   local report="${TAILSCALE_RENDERED_FILE}" all=false json=false option
   for option in "$@"; do
@@ -1260,8 +1266,12 @@ peers_status() {
     if [[ "${all}" == "false" && -r "${PEERS_CONTACTED_JSON}" ]]; then
       report="${PEERS_CONTACTED_JSON}"
     fi
-  elif [[ "${all}" == "true" && -r "${PEERS_ALL_FILE}" ]]; then
-    report="${PEERS_ALL_FILE}"
+  elif [[ "${all}" == "true" ]]; then
+    if [[ -r "${PEERS_ALL_FILE}" ]]; then
+      report="${PEERS_ALL_FILE}"
+    fi
+  elif peers_use_color && [[ -r "${PEERS_COLOR_FILE}" ]]; then
+    report="${PEERS_COLOR_FILE}"
   fi
 
   if ! is_running http-proxy 2>/dev/null || ! is_running tailscale_peers 2>/dev/null; then
@@ -1285,6 +1295,8 @@ peers_status() {
 show_peers_summary() {
   if ! peers_enabled; then
     echo "Peer routing is disabled. Run ${0} peers enable tailscale or ${0} peers enable netbird."
+  elif peers_use_color && [[ -s "${PEERS_BRIEF_COLOR_FILE}" ]]; then
+    cat "${PEERS_BRIEF_COLOR_FILE}"
   elif [[ -s "${PEERS_BRIEF_FILE}" ]]; then
     cat "${PEERS_BRIEF_FILE}"
   else
