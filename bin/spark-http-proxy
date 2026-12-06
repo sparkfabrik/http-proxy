@@ -650,7 +650,7 @@ show_usage() {
   echo "  install-completion   Install completion to shell profile"
   echo ""
   echo "Update & Maintenance:"
-  echo "  upgrade              Pull latest images and recreate containers (preserves volumes)"
+  echo "  upgrade              Update the CLI, then pull the latest images and recreate containers"
   echo "  self-update          Update the script and compose files from the git repository"
   echo ""
   echo "Docker Compose Passthrough:"
@@ -1121,7 +1121,7 @@ prepare_peer_routing() {
 
 peers_login() {
   write_netbird_status || return 1
-  dc_tailscale run --rm -it --no-deps --user "$(id -u):$(id -g)" \
+  dc_tailscale --progress quiet run --rm -it --no-deps --user "$(id -u):$(id -g)" \
     tailscale_peers /usr/local/bin/peers login netbird
 }
 
@@ -1144,7 +1144,7 @@ apply_peer_choice() {
 }
 
 check_peer_status() {
-  dc_tailscale run --rm -T --no-deps --user "$(id -u):$(id -g)" \
+  dc_tailscale --progress quiet run --rm -T --no-deps --user "$(id -u):$(id -g)" \
     tailscale_peers /usr/local/bin/peers check-status "$1"
 }
 
@@ -1568,7 +1568,7 @@ self_update() {
   repo_dir="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null)" || {
     log_error "Not a git repository. Self-update requires a git-based installation."
     log_info "Re-run the installer: https://github.com/sparkfabrik/http-proxy#installation"
-    exit 1
+    return 1
   }
 
   # Abort if there are local modifications
@@ -1576,7 +1576,7 @@ self_update() {
     log_error "Local changes detected in: ${repo_dir}"
     log_warning "Aborting to avoid overwriting local modifications."
     log_info "Commit or stash your changes, then retry."
-    exit 1
+    return 1
   fi
 
   local current_branch current_commit upstream head after
@@ -1587,13 +1587,13 @@ self_update() {
   if [[ -z "${upstream}" ]]; then
     log_error "Branch '${current_branch}' tracks no remote branch, so there is nothing to update from"
     log_info "Set one with: git -C ${repo_dir} branch --set-upstream-to=origin/${current_branch}"
-    exit 1
+    return 1
   fi
 
   log_info "Checking for updates on branch '${current_branch}' (currently at ${current_commit})..."
   if ! git -C "${repo_dir}" fetch --quiet; then
     log_error "Could not reach the remote to check for updates"
-    exit 1
+    return 1
   fi
 
   head="$(git -C "${repo_dir}" rev-parse HEAD)"
@@ -1612,7 +1612,7 @@ self_update() {
   # Matches the remote exactly, whether it moved on or was rewritten.
   if ! git -C "${repo_dir}" reset --hard "${after}" >/dev/null; then
     log_error "Could not match ${upstream}"
-    exit 1
+    return 1
   fi
 
   local new_commit
@@ -1626,7 +1626,8 @@ self_update() {
     # The pull has just rewritten this file, and bash reads a script by byte
     # offset as it runs, so continuing here would run a mix of the old and the
     # new one. exec replaces the process with the updated script.
-    exec "${SCRIPT_PATH}" upgrade
+    # The flag stops the updated script from updating itself again.
+    exec env HTTP_PROXY_SKIP_SELF_UPDATE=1 "${SCRIPT_PATH}" upgrade
   fi
 }
 
@@ -1978,6 +1979,11 @@ generate-mkcert | list-certs | remove-cert)
   exit $?
   ;;
 upgrade)
+  # The CLI and compose files move with the images, so update them first. A
+  # failed update leaves the current CLI, and the images are still upgraded.
+  if [[ "${HTTP_PROXY_SKIP_SELF_UPDATE:-}" != "1" ]]; then
+    self_update || log_warning "Could not update the CLI, upgrading the images for the current one"
+  fi
   ensure_state_dir
   ensure_running
   log_info "Upgrading HTTP Proxy images..."
@@ -1987,7 +1993,7 @@ upgrade)
   show_version
   ;;
 self-update)
-  self_update
+  self_update || exit 1
   ;;
 *) dc_cmd "$@" ;;
 esac
