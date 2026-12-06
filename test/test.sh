@@ -2697,8 +2697,8 @@ PY_TTY
     compatibility="$(sed -n '/^Compatibility:$/,/^$/p' <<<"${help}")"
     for alias in start-with-tailscale stop-tailscale tailscale-peers tailscale-status; do
         if ! grep -Eq "^  ${alias} +Old name for .*peers" <<<"${compatibility}" ||
-            [[ "${completion}" != *"${alias}"* ]]; then
-            error "help or completion lost the compatibility command ${alias}"
+            [[ "${completion}" == *" ${alias}"* ]]; then
+            error "help lost the compatibility command ${alias}, or completion still offers it"
             return 1
         fi
     done
@@ -2808,7 +2808,7 @@ STATE
     # Peer routing switched off is a choice, not a failure.
     out="$(run_refresh 3 false)"
     total=$((total + 1))
-    if echo "${out}" | grep -qi "disabled" && echo "${out}" | grep -q "start-with-tailscale" &&
+    if echo "${out}" | grep -qi "disabled" && echo "${out}" | grep -q "peers enable tailscale" &&
         ! echo "${out}" | grep -q "exit=0"; then
         success "peer routing disabled is reported, with how to enable it, and does not claim success"
         passed=$((passed + 1))
