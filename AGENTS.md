@@ -395,25 +395,21 @@ Source: `.github/instructions/makefile.instructions.md`
 - Add entries under `[Unreleased]` in the appropriate section (`Added`, `Fixed`, `Changed`)
 - Link entries to the relevant PR: `([#N](https://github.com/sparkfabrik/http-proxy/pull/N))`
 
-## OpenSpec
+## Architecture Decision Records
 
-`openspec/` holds specs under `specs/` and in-flight changes under `changes/`,
-on the `spec-driven` schema in `openspec/config.yaml`. Archived changes sit in
-`changes/archive/` under their completion date.
-
-**A change needs one** when it spans several files and settles an architectural
+Architectural decisions are recorded as ADRs in `docs/adr/`, in the Nygard format with
+a YAML frontmatter block ([ADR 1](docs/adr/0001-record-architecture-decisions.md)).
+**A decision needs one** when it spans several files and settles an architectural
 question, so the reasoning can be reviewed before the code exists. A bug fix or a
-rename does not.
+rename does not. An ADR records why, never how: commands, steps and task lists go to
+the issue, the pull request or a how-to.
 
-```bash
-openspec new change <name>        # scaffold proposal, design, tasks, specs
-openspec status --change <name>   # which artifacts are complete
-openspec validate <name>          # deltas parse and every requirement has a scenario
-openspec archive <name>           # merge deltas into specs/ and file the change
-```
+- [1. Record architecture decisions](docs/adr/0001-record-architecture-decisions.md): new decisions are ADRs in `docs/adr/`; OpenSpec stays as history.
+- [2. NetBird peer routing from a snapshot of the user's own devices](docs/adr/0002-netbird-peer-routing-from-a-device-snapshot.md): only peers matching a signed-in snapshot of the user's devices are contacted over NetBird; one discovery covers both networks.
+- [3. One peers command group for peer routing](docs/adr/0003-peers-command-group.md): `peers enable|disable|login|refresh|status`, with the network as a required argument.
 
-Specs describe observable behaviour. Go identifiers, Traefik rule syntax and the
-reasoning behind a decision belong in `design.md`, not in a spec.
+`openspec/` holds the specifications and archived changes written before ADR 1. It is
+history and is not used for new decisions.
 
 ## Git workflow
 
