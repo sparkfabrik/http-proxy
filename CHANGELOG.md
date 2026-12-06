@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- NetBird peer routing forwards to devices that match your signed-in device snapshot. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
+- `peers` manages Tailscale and NetBird forwarding and shows discovery results. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
 - `spark-http-proxy certs` groups the certificate commands: `list` is a table of every certificate with its files, `describe` reads one with openssl and says what it covers and whether the proxy serves it, `generate` and `delete` keep their behaviour ([#160](https://github.com/sparkfabrik/http-proxy/issues/160))
 - `spark-http-proxy hosts` lists what the proxy serves, which machine serves it, and the directory local containers run from
 - HTTPS to a forwarded hostname needs a certificate on the machine reaching it, now documented ([#118](https://github.com/sparkfabrik/http-proxy/issues/118))
@@ -30,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The old Tailscale commands remain compatibility names for the `peers` commands. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
+- Peer probes connect directly and refuse redirects. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
+- The proxy writes state files with the host user’s ownership. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
 - `spark-http-proxy hosts describe` reads the container live: image, status and uptime, the port it is routed to, the backend and network, whether it answers through the proxy, its mounts, and its command with secrets redacted by flag name ([#164](https://github.com/sparkfabrik/http-proxy/issues/164))
 - `tailscale-peers --refresh` replaces `tailscale-refresh-peers`, which is removed
 - The peer table has two groups, `PROXY` and `EXCLUDED`, with the reason in a `STATUS` column
@@ -57,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Peer routes are withdrawn when their status source fails, even if the local Traefik API also fails. ([#PR](https://github.com/sparkfabrik/http-proxy/pull/PR))
 - A certificate whose hostname contains `-key`, such as `my-keycloak.spark.loc`, is served: the key filter in the Traefik entrypoint matches the `-key.pem` suffix instead of the substring ([#163](https://github.com/sparkfabrik/http-proxy/issues/163))
 - `hosts` reports only what Traefik serves, including containers whose rule names several hostnames
 - Commands no longer abort on a state directory Docker created as root; they say how to take it back

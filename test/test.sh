@@ -58,9 +58,12 @@ ONEOFF_HOSTNAME="app7.${TEST_DOMAIN}"
 PATH_HOSTNAME="app8.${TEST_DOMAIN}"
 WILDCARD_HOSTNAME="app9.wild.${TEST_DOMAIN}"
 
-# Tailnet peer routing: a second proxy inside the stack standing in for a
+# Peer routing: a second proxy inside the stack stands in for a
 # second machine, with its own backends behind it.
 PEER_PROXY_CONTAINER="test-peer-proxy"
+PEER_OVERLAP_NETWORK="http-proxy-test-peer-overlap"
+PEER_OVERLAP_SUBNET="100.117.46.0/28"
+PEER_OVERLAP_ADDRESS="100.117.46.3"
 PEER_ROOT_CONTAINER="test-peer-root-app"
 PEER_API_CONTAINER="test-peer-api-app"
 PEER_SHARED_CONTAINER="test-peer-shared-app"
@@ -853,18 +856,19 @@ test_virtual_path_fallthrough() {
     [ "$passed" -eq "$total" ]
 }
 
-# Cleanup test containers
-# Tailnet peer routing: a second Traefik stands in for a second machine, found
-# through a synthetic status document read by the file source.
+# Peer routing uses synthetic status files and a second Traefik API in the stack.
 
 peer_compose() {
-    COMPOSE_PROFILES=tailscale docker compose -f compose.yml -f test/compose.peers.yml "$@"
+    HTTP_PROXY_HOST_UID="$(id -u)" HTTP_PROXY_HOST_GID="$(id -g)" \
+        docker compose --profile tailscale -f compose.yml -f test/compose.peers.yml "$@"
 }
 
 cleanup_peer_stack() {
     peer_compose rm -sf tailscale_peers >/dev/null 2>&1 || true
     docker rm -f "$PEER_PROXY_CONTAINER" "$PEER_ROOT_CONTAINER" "$PEER_API_CONTAINER" \
         "$PEER_SHARED_CONTAINER" "$LOCAL_SHARED_CONTAINER" >/dev/null 2>&1 || true
+    docker network disconnect "$PEER_OVERLAP_NETWORK" "$TRAEFIK_PROXY_NAME" >/dev/null 2>&1 || true
+    docker network rm "$PEER_OVERLAP_NETWORK" >/dev/null 2>&1 || true
     rm -rf "$PEER_STATE_DIR" "$PEER_DYNAMIC_DIR" "$PEER_CONFIG_FILE" \
         "$PEER_MERGED_COMPOSE" "$PEER_CLI_HOME" 2>/dev/null || true
 }
@@ -943,13 +947,14 @@ EOF
 
 # Writes the tailnet status document, with the stand-in's account as argument.
 write_tailnet_status() {
-    local peer_user_id="$1" peer_address="$2"
+    local peer_user_id="$1" peer_address="$2" backend_state="${3:-Running}"
 
     mkdir -p "$PEER_STATE_DIR"
     chmod 700 "$PEER_STATE_DIR"
 
     cat > "${PEER_STATE_DIR}/tailscale-status.json" <<EOF
 {
+  "BackendState": "${backend_state}",
   "Self": {"HostName": "machine-a", "Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.1"]},
   "Peer": {
     "nodekey:machine-b": {
@@ -977,10 +982,11 @@ prepare_peer_cli_home() {
     rm -rf "$PEER_CLI_HOME"
     mkdir -p "${PEER_CLI_HOME}/.local/spark/http-proxy"
     ln -s "$(pwd)/${PEER_STATE_DIR}" "${PEER_CLI_HOME}/.local/spark/http-proxy/state"
-    printf 'true\n' >"${PEER_CLI_HOME}/.local/spark/http-proxy/tailscale-enabled"
+    printf 'tailscale=true\n' >"${PEER_CLI_HOME}/.local/spark/http-proxy/optional-stacks"
     # Both profiles active, so the rendered file keeps every service and the
     # CLI's own resolution decides which of them a command brings up.
-    COMPOSE_PROFILES=tailscale,metrics docker compose -f compose.yml -f test/compose.peers.yml \
+    HTTP_PROXY_HOST_UID="$(id -u)" HTTP_PROXY_HOST_GID="$(id -g)" \
+        docker compose --profile tailscale --profile metrics -f compose.yml -f test/compose.peers.yml \
         config >"$PEER_MERGED_COMPOSE" 2>/dev/null
 }
 
@@ -2957,6 +2963,177 @@ test_peers_command_group() (
     success "peers validates before saving, honours overrides, refreshes both clients, and selects service-rendered reports"
 )
 
+write_netbird_status() {
+    local local_range="$1" peer="$2" unlisted="${3:-}" details total=1
+    details="{\"fqdn\":\"netbird-peer.example.test\",\"netbirdIp\":\"${peer}\"}"
+    if [ -n "$unlisted" ]; then
+        details+=",{\"fqdn\":\"unlisted.example.test\",\"netbirdIp\":\"${unlisted}\"}"
+        total=2
+    fi
+    mkdir -p "$PEER_STATE_DIR" && chmod 700 "$PEER_STATE_DIR" || return 1
+    cat >"${PEER_STATE_DIR}/netbird-status.json.tmp" <<EOF_STATUS
+{
+  "daemonStatus": "Connected",
+  "netbirdIp": "${local_range}",
+  "management": {"url": "https://vpn.example.test"},
+  "peers": {"total": ${total}, "details": [${details}]}
+}
+EOF_STATUS
+    chmod 600 "${PEER_STATE_DIR}/netbird-status.json.tmp" &&
+        mv "${PEER_STATE_DIR}/netbird-status.json.tmp" "${PEER_STATE_DIR}/netbird-status.json"
+}
+
+write_netbird_snapshot() {
+    local address="$1" created
+    created="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
+    cat >"${PEER_STATE_DIR}/netbird-snapshot.json.tmp" <<EOF_SNAPSHOT
+{
+  "owner": "owner@example.test",
+  "userId": "owner",
+  "managementUrl": "https://vpn.example.test",
+  "createdAt": "${created}",
+  "devices": [{"name": "netbird-peer.example.test", "ip": "${address}"}]
+}
+EOF_SNAPSHOT
+    chmod 600 "${PEER_STATE_DIR}/netbird-snapshot.json.tmp" &&
+        mv "${PEER_STATE_DIR}/netbird-snapshot.json.tmp" "${PEER_STATE_DIR}/netbird-snapshot.json"
+}
+
+# Poll the full service report for the requested outcomes before checking HTTP.
+# A negative HTTP assertion by itself could pass before discovery had run.
+wait_peer_report() {
+    python3 - "${PEER_STATE_DIR}/tailscale-peers.json" "$1" <<'PY_REPORT'
+import json
+import sys
+import time
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = json.loads(sys.argv[2])
+last = {}
+for _ in range(40):
+    try:
+        last = json.loads(path.read_text())
+        networks = {network["name"]: network for network in last["networks"]}
+        for name, check in expected.items():
+            network = networks[name]
+            if network["enabled"] != check["enabled"]:
+                raise AssertionError(f"unexpected enabled state for {name}")
+            peers = {peer["name"]: peer for peer in network["peers"]}
+            for peer_name, fields in check.get("peers", {}).items():
+                if any(peers[peer_name].get(field) != value for field, value in fields.items()):
+                    raise AssertionError(f"unexpected peer state for {peer_name}")
+        sys.exit(0)
+    except (OSError, ValueError, KeyError, AssertionError):
+        time.sleep(0.25)
+print(f"Peer report did not reach {expected}. Last report: {last}", file=sys.stderr)
+sys.exit(1)
+PY_REPORT
+}
+
+test_netbird_peer_routing() {
+    local peer="$1" unlisted local_range discovery_id logs
+    # The existing API backend doubles as a probe sentinel. Its fixture port
+    # is reachable inside Docker and has no published host port.
+    docker exec -i "$PEER_API_CONTAINER" sh <<'SH_SENTINEL' || return 1
+set -e
+cat > /etc/nginx/conf.d/probe-sentinel.conf <<'NGINX'
+server {
+    listen 30000;
+    access_log /dev/stdout;
+    location / { return 200 "[]"; }
+}
+NGINX
+nginx -s reload
+for _ in 1 2 3 4 5; do
+    if wget -qO /dev/null http://127.0.0.1:30000/fixture-ready; then
+        exit 0
+    fi
+    sleep 1
+done
+exit 1
+SH_SENTINEL
+    unlisted="$(docker inspect -f '{{with index .NetworkSettings.Networks "http-proxy_default"}}{{.IPAddress}}{{end}}' "$PEER_API_CONTAINER")" || return 1
+    # Use a fixture address in the real Docker subnet as the status self IP.
+    local_range="$(docker inspect -f '{{with index .NetworkSettings.Networks "http-proxy_default"}}{{.IPAddress}}/{{.IPPrefixLen}}{{end}}' "$TRAEFIK_PROXY_NAME")" || return 1
+    [ -n "$unlisted" ] && [ -n "$local_range" ] || return 1
+
+    write_tailnet_status 1 "$peer" || return 1
+    write_netbird_status "$local_range" "$peer" "$unlisted" || return 1
+    write_netbird_snapshot "$peer" || return 1
+    PEER_TEST_TAILSCALE_ENABLED=false PEER_TEST_NETBIRD_ENABLED=true \
+        peer_compose up -d --no-deps tailscale_peers >/dev/null || return 1
+    wait_peer_report '{
+        "tailscale":{"enabled":false},
+        "netbird":{"enabled":true,"peers":{
+            "netbird-peer.example.test":{"state":"forwarding","contacted":true},
+            "unlisted.example.test":{"state":"not in the device snapshot","contacted":false}
+        }}
+    }' || return 1
+    test_body "$PEER_HOSTNAME" "" "$PEER_ROOT_BODY" \
+        "a NetBird device in the snapshot forwards through the second proxy" || return 1
+    peer_compose exec -T tailscale_peers wget -qO /dev/null "http://${unlisted}:30000/fixture-ready" || return 1
+    logs="$(docker logs "$PEER_API_CONTAINER" 2>&1)" || return 1
+    if ! grep -Fq 'GET /fixture-ready ' <<<"$logs" || grep -Fq 'GET /api/http/' <<<"$logs"; then
+        error "the sentinel was unavailable or a NetBird device outside the snapshot was contacted"
+        return 1
+    fi
+    success "the reachable NetBird device outside the snapshot was never probed"
+
+    PEER_TEST_NETBIRD_ENABLED=true peer_compose up -d --no-deps tailscale_peers >/dev/null || return 1
+    wait_peer_report '{
+        "tailscale":{"enabled":true,"peers":{"machine-b":{"state":"via NetBird","contacted":true}}},
+        "netbird":{"enabled":true,"peers":{
+            "netbird-peer.example.test":{"state":"forwarding","contacted":true},
+            "unlisted.example.test":{"state":"not in the device snapshot","contacted":false}
+        }}
+    }' || return 1
+    test_body "$PEER_HOSTNAME" "/api" "$PEER_API_BODY" \
+        "with both networks enabled the shared installation forwards via NetBird" || return 1
+    logs="$(docker logs "$PEER_API_CONTAINER" 2>&1)" || return 1
+    if grep -Fq 'GET /api/http/' <<<"$logs"; then
+        error "a NetBird device outside the snapshot was contacted when both networks were enabled"
+        return 1
+    fi
+
+    # Disqualify the Tailscale path so it cannot hide a retained NetBird route.
+    write_tailnet_status 2 "$peer" || return 1
+    write_netbird_snapshot "$unlisted" || return 1
+    wait_peer_report '{
+        "tailscale":{"enabled":true,"peers":{"machine-b":{"state":"skipped","contacted":false}}},
+        "netbird":{"enabled":true,"peers":{"netbird-peer.example.test":{"state":"saved IP differs","contacted":false}}}
+    }' || return 1
+    test_body_absent "$PEER_HOSTNAME" "" "$PEER_ROOT_BODY" \
+        "a wrong saved NetBird address withdraws the existing route" || return 1
+
+    # Give the same proxy an isolated and reachable address inside 100.64/10.
+    # Prove this address forwards with Tailscale stopped before testing overlap.
+    discovery_id="$(peer_compose ps -q tailscale_peers)" || return 1
+    [ -n "$discovery_id" ] || return 1
+    docker network create --internal --subnet "$PEER_OVERLAP_SUBNET" "$PEER_OVERLAP_NETWORK" >/dev/null || return 1
+    docker network connect --ip "$PEER_OVERLAP_ADDRESS" "$PEER_OVERLAP_NETWORK" "$PEER_PROXY_CONTAINER" || return 1
+    docker network connect "$PEER_OVERLAP_NETWORK" "$discovery_id" || return 1
+    docker network connect "$PEER_OVERLAP_NETWORK" "$TRAEFIK_PROXY_NAME" || return 1
+    # Keep the bridge eligible for join-networks while the check runs.
+    docker network connect "$PEER_OVERLAP_NETWORK" "$LOCAL_SHARED_CONTAINER" || return 1
+    write_tailnet_status 2 "$PEER_OVERLAP_ADDRESS" Stopped || return 1
+    write_netbird_status '100.117.46.14/28' "$PEER_OVERLAP_ADDRESS" || return 1
+    write_netbird_snapshot "$PEER_OVERLAP_ADDRESS" || return 1
+    wait_peer_report '{
+        "netbird":{"enabled":true,"peers":{"netbird-peer.example.test":{"state":"forwarding","address":"100.117.46.3"}}}
+    }' || return 1
+    test_body "$PEER_HOSTNAME" "" "$PEER_ROOT_BODY" \
+        "the overlapping-range address forwards with Tailscale stopped" || return 1
+
+    write_tailnet_status 1 "$PEER_OVERLAP_ADDRESS" || return 1
+    wait_peer_report '{
+        "tailscale":{"enabled":true,"peers":{"machine-b":{"state":"skipped: overlapping range","contacted":false}}},
+        "netbird":{"enabled":true,"peers":{"netbird-peer.example.test":{"state":"skipped: overlapping range","contacted":false}}}
+    }' || return 1
+    test_body_absent "$PEER_HOSTNAME" "" "$PEER_ROOT_BODY" \
+        "with both VPNs up the overlapping address is skipped and its route withdrawn"
+}
+
 test_tailscale_peer_routing() {
     local passed=0 total=0
     local traefik_image peer_address
@@ -2993,6 +3170,11 @@ test_tailscale_peer_routing() {
     if [ -z "$peer_address" ]; then
         error "Cannot determine the second machine's address"
         return 1
+    fi
+
+    total=$((total + 1))
+    if test_netbird_peer_routing "$peer_address"; then
+        passed=$((passed + 1))
     fi
 
     # A machine belonging to another account must contribute nothing, however
@@ -3264,7 +3446,7 @@ s.bind(os.path.basename(path))
 
     cleanup_peer_stack
 
-    log "Tailnet peer routing: ${passed}/${total} passed"
+    log "Tailscale and NetBird peer routing: ${passed}/${total} passed"
     [ "$passed" -eq "$total" ]
 }
 
@@ -3288,7 +3470,7 @@ full_cleanup_and_rebuild() {
     docker image prune -f >/dev/null 2>&1 || true
     log "Building Docker images..."
     # With the profile: compose build skips services whose profile is inactive.
-    COMPOSE_PROFILES=tailscale docker compose build --pull
+    docker compose --profile tailscale build --pull
     success "Build completed"
 }
 
@@ -3495,8 +3677,8 @@ main() {
     total=$((total + 1))
     test_peers_command_group && passed=$((passed + 1))
 
-    # Tailnet peer routing: brings up a second proxy of its own, and removes it.
-    log "Testing tailnet peer routing..."
+    # Peer routing brings up a second proxy for both VPN fixtures and removes it.
+    log "Testing Tailscale and NetBird peer routing..."
     total=$((total + 1))
     local peers_passed=0
     test_tailscale_peer_routing && peers_passed=1

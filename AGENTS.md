@@ -16,7 +16,7 @@ Guidance for agentic coding agents working in this repository.
 Spark HTTP Proxy is a local development reverse proxy built on Traefik. It consists of:
 
 - **`bin/spark-http-proxy`** — Bash CLI wrapper (the user-facing tool)
-- **`cmd/`** — Go binaries: `dns-server`, `dinghy-layer`, `join-networks`, `tailscale-peers`
+- **`cmd/`** — Go binaries: `dns-server`, `dinghy-layer`, `join-networks`, `peers`
 - **`pkg/`** — Shared Go packages (`config`, `logger`, `service`, `utils`)
 - **`build/`** — Dockerfiles for each service (traefik, prometheus, grafana, services)
 - **`bin/compose.yml`** — Production compose (GHCR pre-built images)
@@ -49,17 +49,7 @@ and surround it. Understanding their interaction requires reading across `cmd/`,
    events and **connects the `http-proxy` container to any Docker network that
    holds a manageable container**. Without it, routes resolve but traffic can't
    reach the backend. See `docs/network-joining-flow.md`.
-4. **`tailscale_peers`** (`cmd/tailscale-peers`) — the cross-machine layer, and
-   the only optional one: it runs behind the `tailscale` compose profile and does
-   nothing unless `HTTP_PROXY_TAILSCALE_ENABLED=true`. It reads the tailnet
-   status document from a source (`pkg/tailscale`: the daemon's unix socket, or a
-   file the host writes on macOS), probes each machine of the same account for
-   its routing table over the Traefik API on port 30000 (`pkg/traefikapi`), and
-   **writes `tailscale-peer-*.yaml` into the same `traefik_dynamic` volume**,
-   forwarding a hostname no local container serves to the machine that serves it.
-   The same-user check lives in `pkg/tailscale` alone and reads no configuration,
-   which is what keeps it from depending on the platform. See the
-   **Tailnet peer routing** section below.
+4. **`tailscale_peers`** (`cmd/peers`) runs `peers serve` behind the `tailscale` Compose profile. Either VPN can enable it. It reads Tailscale ownership or matches NetBird status against a device snapshot, then asks trusted peers for their routes and writes `tailscale-peer-*.yaml` into `traefik_dynamic`.
 5. **`dns`** (`cmd/dns-server`) — built on `github.com/miekg/dns`. Resolves
    configured TLDs/domains (default `*.loc`) to `127.0.0.1` so no `/etc/hosts`
    editing is needed. Optionally forwards non-matching queries upstream.
@@ -79,10 +69,7 @@ directly by Traefik's Docker provider) and `VIRTUAL_HOST` env vars (translated
 by `dinghy_layer` into files). Both require `join_networks` to have bridged the
 network first.
 
-That is the local mechanism. The cross-machine one, `tailscale_peers`, ends in
-the same volume and the same file provider, and is diagrammed in the README
-under "How the routes get there", alongside the request path that reads what
-both of them write.
+Peer discovery writes to the same volume and Traefik reads it through the same file provider. See [Peer routing](README.md#peer-routing) for the discovery flow.
 
 ### Shared Go packages (`pkg/`)
 
@@ -94,6 +81,11 @@ both of them write.
   loop (`EventHandler` interface, `RunWithSignalHandling`). Both `dinghy_layer`
   and `join_networks` are `EventHandler` implementations on top of this. Performs
   an initial full scan, then streams events with signal-based graceful shutdown.
+- **`pkg/tailscale`** reads socket or file status and applies the same-user filter.
+- **`pkg/netbird`** reads host-written status and the device snapshot, then matches candidates by DNS name, IPv4 address and management URL.
+- **`pkg/netbirdlogin`** runs device authorization and writes a verified ownership snapshot.
+- **`pkg/traefikapi`** checks declarations and reads host-constrained rules.
+- **`pkg/statefile`** publishes host-owned state files and hands back root-owned regular files on startup.
 - **`pkg/logger`**, **`pkg/utils`** — leveled logging (`LOG_LEVEL`) and helpers.
 
 All four binaries build from the **same `build/Dockerfile`** (multi-stage) and
@@ -113,95 +105,29 @@ entirely, `VIRTUAL_HOST` included. That is intentional (native labels win) but
 easy to trip over by adding a middleware label alone, so the layer now warns
 when it happens.
 
-## Tailnet peer routing
+## Peer routing
 
-Off by default. The narrative is in the README; these are the constraints that
-are easy to break, and the diagram is in the architecture section above.
+The `peers serve` binary runs one discovery cycle over both optional networks. Compose retains the `tailscale_peers` service name and `tailscale` profile. Each network supplies candidates through its trust check. Declaration, route validation, hostname ownership, reconciliation and reporting are shared.
 
-**The ownership filter is the trust boundary.** `Status.Peers` in
-`pkg/tailscale/status.go` accepts a machine only when its `UserID` matches
-`Self.UserID`. That package reads no environment at all, deliberately: no setting
-can reach the filter. Three tests guard it, and a change that makes ownership
-configurable is a change to the capability, not an implementation detail.
+**The ownership checks define who may be contacted.** `pkg/tailscale.Status.Peers` accepts online peers whose `UserID` matches `Self.UserID`. It reads no environment. Socket and file sources feed the same filter. NetBird accepts a peer only when its status FQDN and IPv4 match the snapshot and the management URLs agree. The snapshot name comes from the management API's `dns_label`, with a case-insensitive comparison and an optional final dot. Missing, stale, malformed or hidden status fails the appropriate network's source check. An empty peer list is a valid result.
 
-**A source produces a document; everything downstream is shared.** Adding a
-platform means adding a `tailscale.Source`, never a second filter. A source that
-cannot produce a document contributes nothing that cycle: an unreachable daemon
-and an empty tailnet are different states and are reported differently.
+**The NetBird snapshot is a trust input.** `peers login netbird` writes it as the host user after confirming that the signed-in user owns the local NetBird device. Login uses HTTPS device authorization. The access token goes only to the management origin, and tokens are discarded after login. The snapshot has no expiry. Its age, changed addresses, absent devices and newer snapshots on adopted peers produce warnings. The unreferenced snapshot middleware publishes only the creation timestamp.
 
-**A machine is adopted only if it declares itself.** `build/traefik/entrypoint.sh`
-writes `spark-http-proxy-declaration.yaml`, a middleware named
-`traefikapi.ProxyDeclarationName` that no router references, so it changes no
-routing on the machine that publishes it. `Client.Declares` is asked before the
-routing table, so a machine that is not this proxy costs one request. The check
-fails closed, which means **both machines need this version before anything is
-forwarded**. The declaration is written unconditionally, including when peer
-routing is disabled: it says what the proxy is, not what it does. Its name must
-stay outside the `tailscale-peer-*.yaml` glob, or disabling forwarding on a
-machine would also make it undiscoverable by everyone else.
+**Overlap applies to both networks.** The host writer refreshes both installed VPN clients so discovery can check both ranges even when only one VPN is enabled for routing. If both VPNs are up, skip every candidate in the intersection of NetBird's reported IPv4 prefix and Tailscale's `100.64.0.0/10` before probing. Withdraw an existing route to a skipped address and report the address and reason.
 
-**A peer rule is copied verbatim, so it has to be constrained.** `Routes` in
-`pkg/traefikapi` refuses a rule unless every top-level alternative names a host
-it is not negating: `Host(`peer.loc`) || PathPrefix(`/`)` would otherwise become
-a local router matching every request, and hostname extraction sees only
-`peer.loc`, so local precedence would never recognise the shadowing as a
-collision. A rule that does not parse confidently is refused for the same reason.
-Refusals are logged and reported rather than dropped silently.
+**Trust failures withdraw routes before the local API read.** A failed ownership check or an overlapping address removes the affected forwarding files even if the local Traefik API also fails. An API outage can leave previously applied routes whose candidates still pass trust and overlap checks. Stopping discovery withdraws its routes. At Traefik startup the entrypoint clears leftover forwarding files when neither VPN is enabled.
 
-**File ownership in the dynamic directory is scoped by prefix.**
-`tailscale-peers` removes only `tailscale-peer-*.yaml` and `dinghy-layer` removes
-only `^[0-9a-f]{12}\.yaml$`, so neither can delete the other's files or the
-entrypoint's `auto-tls.yml`. That prefix is also the loop guard read back from
-peers (`traefikapi.PeerRouterPrefix`) and the glob the Traefik entrypoint clears
-when the behaviour is disabled. **All three move together.**
+**Probes require a declaration, bypass proxies and refuse redirects.** The Traefik entrypoint writes the unreferenced declaration on every startup, including when peer routing is disabled. Recognition comes before reading a peer's routing table. The declaration's installation ID survives restarts in the dynamic volume. If two addresses declare the same ID, discovery uses NetBird. Older declarations without an ID are valid and cannot be merged. Traefik clears the HTTP and HTTPS proxy environment variables so backend requests also use direct connections.
 
-**Disabling has to actually disable.** With the profile off the service never
-starts, so nothing would clear the files it left behind. The entrypoint removes
-them at startup unless `HTTP_PROXY_TAILSCALE_ENABLED=true`, which is why the
-Traefik service receives that variable. Startup is too late for `stop-tailscale`,
-so the service also withdraws its own routes as it shuts down: stopping peer
-routing must stop forwarding without a proxy restart.
+**Every alternative of a forwarded rule must be bounded by a non-negated hostname.** `pkg/traefikapi.Routes` rejects an unparseable rule or one such as `Host("peer.loc") || PathPrefix("/")`. Discovery keeps local hostname precedence and reports collisions. The forwarded rule and priority come from the peer.
 
-**The three timing values are independent on purpose.** The refresh interval
-(60 seconds) paces the cycle, `HTTP_PROXY_TAILSCALE_STATUS_MAX_AGE` (10 minutes)
-bounds how stale a host-written ownership document may be, and the probe backoff
-ceiling (15 minutes) bounds how long a failing machine goes unprobed. The
-staleness tolerance was once derived from the interval, which meant slowing the
-poll silently loosened a trust input. Keep them separate, and have tests drive
-the interval explicitly rather than inheriting the default.
+**Both networks share the `tailscale-peer-` loop guard.** Older peers recognize that prefix. NetBird uses a separate filename namespace under it. The forwarded router prefix, discovery's cleanup pattern and the entrypoint's cleanup glob move together. The proxy declaration, installation ID and NetBird snapshot middleware sit outside the cleanup glob. Dinghy layer owns only `^[0-9a-f]{12}\.yaml$`.
 
-**The compose socket mount lives in `compose.tailscale-socket.yml`.** A platform
-without a daemon socket has no path to mount, and a bind mount of a missing path
-gets a directory created for it. `bin/spark-http-proxy` passes that file only
-when the source is `socket`, and builds its compose invocation as the
-`COMPOSE_FILES` array; `COMPOSE_FILE` stays a single path because Compose reads
-it as a `:`-separated list.
+**Timing and source settings are independent.** The discovery interval defaults to 60 seconds, each file source's maximum status age defaults to 10 minutes, and peer probe backoff caps at 15 minutes. A change to polling must leave trust freshness unchanged. The Tailscale daemon socket mount lives in `compose.tailscale-socket.yml`. The CLI adds it through the `COMPOSE_FILES` array only for a socket that exists. `COMPOSE_FILE` stays a single path.
 
-**The state directory is a trust input**, not a scratch area: the document in it
-decides where traffic goes. It is created `0700` and the status document `0600`.
+**Use service-rendered reports and acknowledgements.** The CLI prints the text or JSON report written by the service. A refresh writes the host status, signals one cycle, and waits for that cycle to finish publishing its report. The host state directory is private `0700` and the status files and snapshot use `0600`. `pkg/statefile` publishes service-written state atomically with the supplied host UID and GID. Startup hands back root-owned regular files inside `/state` without following links.
 
-**The command line reports, it does not discover.** The service renders its own
-report next to the state file (`Report.Render`), and `spark-http-proxy
-tailscale-peers` prints it. Keep it that way: a formatter in shell would be a
-second implementation of what a peer contributed, and would need a JSON parser
-this project does not depend on.
-
-**A test that names a host path is testing the host.** Point every fixture at
-something the test created under its own directory, never at `/var/run`, `~` or
-an installed binary: an assertion naming `/var/run/tailscale/tailscaled.sock`
-passed on a developer machine running Tailscale and proved nothing, and one
-resolving the `tailscale` client found `/usr/bin/tailscale` and never exercised
-the refusal it was written for. Both would have passed against code that ignored
-their input entirely. Where the fixture has to be a real object, such as a unix
-socket, create it: `python3` can bind one, and it outlives the process.
-
-**The integration test uses the file source with a synthetic status document**,
-so the ownership filter runs during the test instead of being bypassed by it. A
-second Traefik inside the stack stands in for a second machine, with its own
-static config listening on port 30000, since inside the stack there is no host
-port mapping. Build with the profile active: `docker compose build` skips
-profile-gated services, so a plain build leaves `tailscale_peers` on a stale
-image and the suite silently tests old code.
+**Use test-owned status documents, paths, clients and VPN addresses.** The integration suite feeds both real trust filters synthetic files and uses an in-stack Traefik on port 30000. Its overlap test uses an isolated Docker bridge, and its untrusted peer has an HTTP sentinel that records probes. Build with `docker compose --profile tailscale build` so the optional service image contains the code under test. Never use an installed client, a host daemon socket or the user's state as a test fixture.
 
 ## Build Commands
 
@@ -277,19 +203,11 @@ uses `bin/compose.yml` with pre-built GHCR images.
 
 Sorted by what a command does to state that cannot be recreated.
 
-**Read freely.** `status`, `show-config`, `tailscale-peers`, `certs list`, `certs describe`,
-`logs`, `self-test`.
+**Read freely.** `status`, `show-config`, `peers status`, `certs list`, `certs describe`, `logs` and `self-test`.
 
-**Run deliberately.** `start*`, `restart`, `stop-metrics`, `stop-tailscale`,
-`upgrade`, `self-update`, `configure-dns`, `certs generate`,
-`tailscale-peers --refresh`. Recoverable, but they restart containers, rewrite
-system DNS, or install a certificate authority.
+**Run deliberately.** `start*`, `restart`, `stop-metrics`, `upgrade`, `self-update`, `configure-dns`, `certs generate`, `peers enable`, `peers disable` and `peers refresh`. Enabling NetBird starts login if no snapshot exists.
 
-**Ask first.** `clean` and `destroy` (both remove volumes, so both take
-monitoring data; `destroy` also removes images), `certs delete`,
-`docker compose down -v`, `git push --force`, and any write to
-`~/.local/spark/http-proxy/state` — that directory is a trust input rather than
-a cache, since its contents decide whose traffic is forwarded where.
+**Ask first.** `clean` and `destroy` remove volumes and monitoring data. `destroy` also removes images. Ask before `certs delete`, `docker compose down -v`, `git push --force` or writing trust inputs under `~/.local/spark/http-proxy/state`. `peers login netbird` replaces the device snapshot used to decide whose traffic is forwarded.
 
 ## Lint and Format
 
@@ -405,8 +323,8 @@ rename does not. An ADR records why, never how: commands, steps and task lists g
 the issue, the pull request or a how-to.
 
 - [1. Record architecture decisions](docs/adr/0001-record-architecture-decisions.md): new decisions are ADRs in `docs/adr/`; OpenSpec stays as history.
-- [2. NetBird peer routing from a snapshot of the user's own devices](docs/adr/0002-netbird-peer-routing-from-a-device-snapshot.md): only peers matching a signed-in snapshot of the user's devices are contacted over NetBird; one discovery covers both networks.
-- [3. One peers command group for peer routing](docs/adr/0003-peers-command-group.md): `peers enable|disable <network>`, `peers login netbird`, `peers refresh` and `peers status`.
+- [2. NetBird peer routing from a snapshot of the user's own devices](docs/adr/0002-netbird-peer-routing-from-a-device-snapshot.md). Accepted. NetBird checks a snapshot of the user’s devices, and one discovery cycle covers both VPNs.
+- [3. One peers command group for peer routing](docs/adr/0003-peers-command-group.md). Accepted. The `peers` command group manages both networks and reports the last discovery cycle.
 
 `openspec/` holds the specifications and archived changes written before ADR 1. It is
 history and is not used for new decisions.

@@ -6,7 +6,7 @@ description: >-
   login takes the NetBird snapshot, refresh runs a cycle, and status reports every
   network with the fix for each problem. It replaces the per-network start and stop
   commands.
-status: proposed
+status: accepted
 date: 2026-12-06
 ---
 
@@ -16,7 +16,7 @@ Date: 2026-12-06
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context
 
