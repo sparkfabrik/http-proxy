@@ -4,8 +4,9 @@
 
 install_mkcert() {
   if command -v mkcert >/dev/null 2>&1; then
-    log_info "Running mkcert -install to ensure root CA is installed..."
-    mkcert -install
+    # Filtered as it runs, not captured: installing the CA can ask for a
+    # password, and its messages have to be on screen by then.
+    mkcert -install 2>&1 | grep -v -e 'already installed' -e '^$' >&2 || true
     return 0
   fi
 
@@ -42,9 +43,12 @@ install_mkcert() {
 # the container's certificate scan, so re-running the scan is what applies a
 # change. A restart applies it too, by running the same scan on the way up, but
 # it drops every connection on the machine.
+#
+# How it was applied is left in CERTS_APPLIED for the caller to report: stopped,
+# scanned or restarted.
 apply_certificates() {
+  CERTS_APPLIED="stopped"
   if ! is_running http-proxy; then
-    log_info "The proxy is not running. The change applies when it starts."
     return 0
   fi
 
@@ -56,7 +60,6 @@ apply_certificates() {
   # matching costs a restart, which still applies the certificate, so the
   # tighter test fails in the safe direction.
   if docker exec http-proxy grep -qE '^[[:space:]]*if .*--tls-only' /entrypoint.sh 2>/dev/null; then
-    log_info "Applying certificates..."
     # Only the proxy knows why a scan failed, and without its message the
     # warning says a thing did not work and nothing about what to look at.
     local scan_error
@@ -71,13 +74,15 @@ apply_certificates() {
       # script move on to a hostname that is not answering yet.
       return 1
     fi
+    CERTS_APPLIED="scanned"
     return 0
   fi
 
   # An older proxy cannot run the scan on its own, and nothing references a new
   # certificate, so nothing would ever apply it. The restart runs the scan.
   log_info "Restarting Traefik to apply the change..."
-  dc_cmd restart traefik
+  dc_cmd restart traefik || return 1
+  CERTS_APPLIED="restarted"
 }
 
 # Reject a certificate argument that names a path rather than a hostname.
@@ -146,22 +151,40 @@ certs_generate() {
     exit 1
   fi
 
-  # Create a safe filename for wildcard domains
-  local safe_filename
-  safe_filename="$(cert_safe_filename "${domain}")"
+  local cert_file key_file mkcert_output
+  cert_file="${CERT_DIR}/$(cert_safe_filename "${domain}").pem"
+  key_file="${cert_file%.pem}-key.pem"
 
-  log_info "Generating certificates for: ${domain}"
-  log_info "Certificate files will be named: ${safe_filename}.pem and ${safe_filename}-key.pem"
+  if ! mkcert_output="$(mkcert -cert-file "${cert_file}" -key-file "${key_file}" "${domain}" 2>&1)"; then
+    echo "${mkcert_output}" >&2
+    log_error "mkcert could not generate a certificate for ${domain}"
+    exit 1
+  fi
+  # mkcert marks what needs attention, such as a wildcard browsers reject, with
+  # this sign. The rest repeats the summary below.
+  grep '⚠' <<<"${mkcert_output}" >&2 || true
 
-  mkcert -cert-file "${CERT_DIR}/${safe_filename}.pem" \
-    -key-file "${CERT_DIR}/${safe_filename}-key.pem" \
-    "${domain}"
+  log_success "Certificate ready for ${domain}"
+  echo ""
+  echo "  certificate    $(cert_abbreviate_home "${cert_file}")"
+  echo "  private key    $(cert_abbreviate_home "${key_file}")"
+  if [[ "${domain}" == \*.* ]]; then
+    echo "  covers         app.${domain#\*.}, but not a.b.${domain#\*.}"
+  else
+    echo "  covers         ${domain}"
+  fi
+  # Only describe requires openssl, so without it the date is left out.
+  local not_after
+  if not_after="$(openssl x509 -in "${cert_file}" -noout -enddate 2>/dev/null)"; then
+    echo "  valid          until $(cert_iso_date "${not_after#notAfter=}")"
+  fi
 
-  log_success "Certificates generated successfully:"
-  log_info "  Certificate: ${CERT_DIR}/${safe_filename}.pem"
-  log_info "  Private key: ${CERT_DIR}/${safe_filename}-key.pem"
-
-  apply_certificates
+  apply_certificates || return 1
+  case "${CERTS_APPLIED}" in
+  scanned) cert_print_served "${cert_file}" ;;
+  restarted) echo "  served         yes, the proxy restarted to load it" ;;
+  stopped) echo "  served         not yet, the proxy is not running. Start it with: $(basename "${0}") start" ;;
+  esac
 }
 
 # Certificate files, keys excluded, in directory order. Empty when there are none.
@@ -265,6 +288,15 @@ cert_name_covers() {
   [[ "${hostname#*.}" == "${name#\*.}" ]]
 }
 
+# Whether the running proxy references a certificate.
+cert_print_served() {
+  if docker exec http-proxy grep -qF "certFile: /traefik/certs/$(basename "$1")" /traefik/dynamic/auto-tls.yml 2>/dev/null; then
+    echo "  served         yes, by the running proxy"
+  else
+    echo "  served         no, the proxy has not applied it. Apply with: $(basename "${0}") restart"
+  fi
+}
+
 # Prints one certificate's record. The caller has run require_openssl.
 cert_describe_file() {
   local cert_file="$1" key_file="${1%.pem}-key.pem" names not_before not_after issuer state
@@ -291,11 +323,7 @@ cert_describe_file() {
 
   # The only field that needs the proxy, so it degrades instead of failing.
   if docker info >/dev/null 2>&1 && is_running http-proxy; then
-    if docker exec http-proxy grep -qF "certFile: /traefik/certs/$(basename "${cert_file}")" /traefik/dynamic/auto-tls.yml 2>/dev/null; then
-      echo "  served         yes, by the running proxy"
-    else
-      echo "  served         no, the proxy has not applied it. Apply with: $(basename "${0}") restart"
-    fi
+    cert_print_served "${cert_file}"
   else
     echo "  served         unknown, the proxy is not running"
   fi
@@ -389,8 +417,8 @@ certs_delete() {
     fi
 
     log_warning "Will remove certificate for: ${domain}"
-    [[ -f "${cert_file}" ]] && { log_info "  Certificate: ${cert_file}"; files+=("${cert_file}"); }
-    [[ -f "${key_file}" ]] && { log_info "  Private key: ${key_file}"; files+=("${key_file}"); }
+    [[ -f "${cert_file}" ]] && { log_info "  Certificate: $(cert_abbreviate_home "${cert_file}")"; files+=("${cert_file}"); }
+    [[ -f "${key_file}" ]] && { log_info "  Private key: $(cert_abbreviate_home "${key_file}")"; files+=("${key_file}"); }
     matched+=("${domain}")
   done
 
@@ -419,7 +447,12 @@ certs_delete() {
   rm -f "${files[@]}"
   log_success "Removed ${#matched[@]} certificate(s): ${matched[*]}"
 
-  apply_certificates
+  apply_certificates || return 1
+  case "${CERTS_APPLIED}" in
+  scanned) log_info "Applied to the running proxy" ;;
+  restarted) log_info "Applied: the proxy restarted" ;;
+  stopped) log_info "The proxy is not running. The change applies when it starts" ;;
+  esac
 }
 
 # One usage string, so the help and the error cannot drift apart.

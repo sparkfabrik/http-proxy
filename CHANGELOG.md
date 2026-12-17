@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `certs generate` prints a short summary that ends with whether the proxy serves the certificate, and `certs delete` says whether the removal was applied. ([#186](https://github.com/sparkfabrik/http-proxy/issues/186))
 - `upgrade` updates the CLI and compose files before the images. ([#181](https://github.com/sparkfabrik/http-proxy/pull/181))
 - `status` shows proxy, DNS, monitoring, and per-VPN forwarding in a compact view. Use `status --verbose` for the Compose container table. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
 - Peer discovery skips phones, tablets and TVs, backs off for up to 15 minutes, checks a device again when it comes back online, and retries all eligible devices on `peers refresh`. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))
