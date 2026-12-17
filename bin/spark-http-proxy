@@ -1613,9 +1613,13 @@ self_update() {
     return 1
   }
 
-  # Abort if there are local modifications
-  if [[ -n "$(git -C "${repo_dir}" status --porcelain 2>/dev/null)" ]]; then
+  # Abort if there are local modifications. Untracked files do not count: the
+  # check before the reset refuses only when the update would overwrite one.
+  local changes
+  changes="$(git -C "${repo_dir}" status --porcelain --untracked-files=no 2>/dev/null)"
+  if [[ -n "${changes}" ]]; then
     log_error "Local changes detected in: ${repo_dir}"
+    echo "${changes}" >&2
     log_warning "Aborting to avoid overwriting local modifications."
     log_info "Commit or stash your changes, then retry."
     return 1
@@ -1649,6 +1653,16 @@ self_update() {
   if ! git -C "${repo_dir}" merge-base --is-ancestor "${head}" "${after}"; then
     log_warning "${upstream} is not a descendant of ${current_commit}, so the commit moves backwards"
     log_info "Files git does not track, such as built binaries, may be discarded"
+  fi
+
+  # A hard reset replaces an untracked file without a word when the update adds
+  # one at the same path, so this dry run has git name the file and stop first.
+  local conflicts
+  if ! conflicts="$(git -C "${repo_dir}" read-tree -n -m -u "${head}" "${after}" 2>&1)"; then
+    log_error "The update would overwrite files in: ${repo_dir}"
+    echo "${conflicts}" >&2
+    log_info "Move or delete them, then retry."
+    return 1
   fi
 
   # Matches the remote exactly, whether it moved on or was rewritten.

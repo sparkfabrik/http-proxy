@@ -2006,6 +2006,59 @@ test_self_update_applies_the_update() {
         error "self-update upgraded with nothing to apply: $(echo "${out}" | tr '\n' ' ')"
     fi
 
+    # Untracked files stay, unless the update adds one at the same path.
+    echo "mine" >"${root}/work/untracked.txt"
+    (
+        cd "${root}/push" || exit 1
+        echo "probe 3" >.self-update-probe
+        git commit -qam "probe 3" && git push -q origin HEAD 2>/dev/null
+    )
+    rc=0
+    out="$(cd "${root}/work" && env PATH="${stub}:${PATH}" HOME="${root}/home" \
+        timeout 120 bin/spark-http-proxy self-update </dev/null 2>&1)" || rc=$?
+
+    total=$((total + 1))
+    if [ "${rc}" -eq 0 ] && echo "${out}" | grep -q "Updated:" &&
+        [ "$(cat "${root}/work/untracked.txt")" = "mine" ]; then
+        success "an untracked file does not block self-update and is kept"
+        passed=$((passed + 1))
+    else
+        error "self-update with an untracked file exited ${rc}: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    (
+        cd "${root}/push" || exit 1
+        echo "upstream" >untracked.txt
+        git add untracked.txt && git commit -qm "same path" && git push -q origin HEAD 2>/dev/null
+    )
+    rc=0
+    out="$(cd "${root}/work" && env PATH="${stub}:${PATH}" HOME="${root}/home" \
+        timeout 120 bin/spark-http-proxy self-update </dev/null 2>&1)" || rc=$?
+
+    total=$((total + 1))
+    if [ "${rc}" -ne 0 ] && echo "${out}" | grep -q "untracked.txt" &&
+        [ "$(cat "${root}/work/untracked.txt")" = "mine" ]; then
+        success "self-update refuses to overwrite an untracked file and names it"
+        passed=$((passed + 1))
+    else
+        error "the untracked file was not protected, exit ${rc}: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    rm -f "${root}/work/untracked.txt"
+    echo "edited" >"${root}/work/.self-update-probe"
+    rc=0
+    out="$(cd "${root}/work" && env PATH="${stub}:${PATH}" HOME="${root}/home" \
+        timeout 120 bin/spark-http-proxy self-update </dev/null 2>&1)" || rc=$?
+
+    total=$((total + 1))
+    if [ "${rc}" -ne 0 ] && echo "${out}" | grep -q "\.self-update-probe" &&
+        [ "$(cat "${root}/work/.self-update-probe")" = "edited" ]; then
+        success "an edited tracked file still blocks self-update and is named"
+        passed=$((passed + 1))
+    else
+        error "the edited file was not protected, exit ${rc}: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
     rm -rf "${root}" "${stub}"
     log "Self-update tests: ${passed}/${total} passed"
     [ "${passed}" -eq "${total}" ]
