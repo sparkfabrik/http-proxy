@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `self-update` no longer stops on untracked files, and names the files when it does stop. ([#188](https://github.com/sparkfabrik/http-proxy/issues/188))
 - A logged-out or stopped Tailscale is reported as not connected instead of an empty tailnet. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))
 - `upgrade` no longer prints every image layer it pulls. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))
 - Peer routes are withdrawn when their status source fails, even if the local Traefik API also fails. ([#177](https://github.com/sparkfabrik/http-proxy/pull/177))
