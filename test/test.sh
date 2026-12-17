@@ -1452,6 +1452,17 @@ STUB
         error "the output announced a restart: $(echo "${out}" | tr '\n' ' ')"
     fi
 
+    # The last line answers whether the new certificate is in use.
+    total=$((total + 1))
+    if echo "${out}" | grep -q "Certificate ready for ${host}" &&
+        echo "${out}" | grep -qF "certificate    ~/" &&
+        echo "${out}" | tail -n 1 | grep -q "served  *yes, by the running proxy"; then
+        success "certs generate ends by saying the proxy serves the certificate"
+        passed=$((passed + 1))
+    else
+        error "the summary is incomplete: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
     # A scan that fails must say what the proxy said. Without it the warning
     # reports that something did not work and nothing about what to look at.
     rc=0; out="$(stub_generate STUB_SCAN_FAILS=1)" || rc=$?
@@ -1492,6 +1503,14 @@ STUB
         error "exit ${rc}, calls: $(tr '\n' ' ' <"${log}")"
     fi
 
+    total=$((total + 1))
+    if echo "${out}" | tail -n 1 | grep -q "served  *not yet, the proxy is not running"; then
+        success "a stopped proxy is named as the reason the certificate is not served"
+        passed=$((passed + 1))
+    else
+        error "the summary does not say the proxy is stopped: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
     # The CLI's own error marker, not the word "error": mkcert prints a Firefox
     # trust-store warning containing it, and matching that would pass or fail
     # this assertion for a reason having nothing to do with the proxy.
@@ -1501,6 +1520,46 @@ STUB
         passed=$((passed + 1))
     else
         error "generating with the proxy stopped read as a failure: $(echo "${out}" | grep "❌" | tr '\n' ' ')"
+    fi
+
+    # mkcert's routine messages are hidden, and the ones that need attention are
+    # not. Only its output and exit status matter here, so this stub writes none
+    # of the files.
+    cat >"${stub}/mkcert" <<'NOISY'
+#!/usr/bin/env bash
+if [ "$1" = "-install" ]; then
+    echo "The local CA is already installed in the system trust store! 👍"
+    echo "The local CA is now installed in the Firefox trust store (requires browser restart)! 🦊"
+    exit 0
+fi
+echo "Created a new certificate valid for the following names 📜"
+echo "Warning: many browsers don't support second-level wildcards ⚠️"
+[ -z "${STUB_MKCERT_FAILS:-}" ] && exit 0
+echo "ERROR: failed to save certificate"
+exit 1
+NOISY
+    chmod +x "${stub}/mkcert"
+
+    rc=0; out="$(stub_generate)" || rc=$?
+    total=$((total + 1))
+    if [ "${rc}" -eq 0 ] &&
+        echo "${out}" | grep -q "requires browser restart" &&
+        echo "${out}" | grep -q "Warning: many browsers" &&
+        ! echo "${out}" | grep -qE "already installed|Created a new certificate"; then
+        success "only the mkcert messages that need attention are shown"
+        passed=$((passed + 1))
+    else
+        error "mkcert messages were not filtered as expected: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    rc=0; out="$(stub_generate STUB_MKCERT_FAILS=1)" || rc=$?
+    total=$((total + 1))
+    if [ "${rc}" -ne 0 ] && echo "${out}" | grep -q "failed to save certificate" &&
+        ! echo "${out}" | grep -q "Certificate ready"; then
+        success "a failing mkcert is reported with its own reason"
+        passed=$((passed + 1))
+    else
+        error "a failing mkcert: exit ${rc}, $(echo "${out}" | tr '\n' ' ')"
     fi
 
     rm -rf "${stub}" "${home}"

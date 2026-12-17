@@ -572,6 +572,20 @@ The `certs generate` command automatically:
 - **Applies the certificate** to the running proxy, without restarting it and
   without dropping connections to anything else it is serving
 
+It ends with a summary of the certificate and whether the proxy serves it:
+
+```
+✅ Certificate ready for *.project.loc
+
+  certificate    ~/.local/spark/http-proxy/certs/_wildcard_.project.loc.pem
+  private key    ~/.local/spark/http-proxy/certs/_wildcard_.project.loc-key.pem
+  covers         app.project.loc, but not a.b.project.loc
+  valid          until 2029-03-17
+  served         yes, by the running proxy
+```
+
+Messages from `mkcert` appear only for a warning, an error or a change to the local CA.
+
 #### Listing, Describing and Removing Certificates
 
 List the certificates currently installed, one row each, with the file that holds the certificate and the one that holds its key:
