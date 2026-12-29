@@ -180,21 +180,64 @@ func (r *Report) render(now time.Time, color, all bool) string {
 	if hasNoProxy {
 		fmt.Fprintln(&b, "\n"+termfmt.Dim.Render(noProxyHint, color))
 	}
-	var collisions []string
-	for _, collision := range r.Collisions {
-		winner, other := collision.ServedBy, collision.AlsoOn
-		if collision.ServedByNetwork != "" && collision.ServedByNetwork != collision.AlsoOnNetwork {
-			winner += " (" + collision.ServedByNetwork + ")"
-			other += " (" + collision.AlsoOnNetwork + ")"
-		}
-		collisions = append(collisions, fmt.Sprintf("%s is served by %s, and also offered by %s", collision.Host, winner, other))
-	}
-	writeReportBlock(&b, termfmt.Warning, color, "Hostnames claimed more than once", collisions...)
-	if r.certificateHostname != "" {
-		fmt.Fprintln(&b)
-		writeCertificateHint(&b, r.certificateHostname, color)
+	writeCollisions(&b, r.Collisions, color)
+	if len(r.uncertified) != 0 {
+		writeCertificateHint(&b, r.uncertified, color)
 	}
 	return b.String()
+}
+
+// writeCollisions says, once per pair of machines, where requests go and
+// whether that is a problem.
+func writeCollisions(b *strings.Builder, collisions []Collision, color bool) {
+	type group struct {
+		first Collision
+		hosts []string
+	}
+	var groups []*group
+	for _, c := range collisions {
+		i := slices.IndexFunc(groups, func(g *group) bool {
+			return g.first.ServedBy == c.ServedBy && g.first.ServedByNetwork == c.ServedByNetwork &&
+				g.first.AlsoOn == c.AlsoOn && g.first.AlsoOnNetwork == c.AlsoOnNetwork
+		})
+		if i < 0 {
+			groups = append(groups, &group{first: c})
+			i = len(groups) - 1
+		}
+		if !slices.Contains(groups[i].hosts, c.Host) {
+			groups[i].hosts = append(groups[i].hosts, c.Host)
+		}
+	}
+
+	for _, g := range groups {
+		c, count := g.first, plural(len(g.hosts), "hostname")
+		if c.sameMachine {
+			name := machineLabel(c.ServedBy)
+			writeReportBlock(b, termfmt.Dim, color, name+" is reachable over both Tailscale and NetBird",
+				count+" forwarded over "+networkTitle(c.ServedByNetwork)+". Nothing is broken.",
+				"Its proxy is too old to be recognised as one machine. To clear this note, run there: spark-http-proxy upgrade")
+			continue
+		}
+		winner, also := c.ServedBy, c.AlsoOn
+		if c.ServedByNetwork != "" && c.ServedByNetwork != c.AlsoOnNetwork {
+			winner += " (" + networkTitle(c.ServedByNetwork) + ")"
+			also += " (" + networkTitle(c.AlsoOnNetwork) + ")"
+		}
+		title, fix := count+" on two machines: requests from here go to "+winner+", not to "+also,
+			"To reach "+also+" instead, stop the container on "+winner+"."
+		if c.ServedBy == localOwner {
+			title = count + " on two machines: requests from here go to this machine, not to " + also
+			fix = "To reach " + also + " instead, stop the container here."
+		}
+		writeReportBlock(b, termfmt.Warning, color, title, strings.Join(g.hosts, ", "), fix)
+	}
+}
+
+func networkTitle(name string) string {
+	if name == netbirdNetwork {
+		return "NetBird"
+	}
+	return "Tailscale"
 }
 
 func networkHeadingGap(name string) string {

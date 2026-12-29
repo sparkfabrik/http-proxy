@@ -6,7 +6,8 @@ install_mkcert() {
   if command -v mkcert >/dev/null 2>&1; then
     # Filtered as it runs, not captured: installing the CA can ask for a
     # password, and its messages have to be on screen by then.
-    mkcert -install 2>&1 | grep -v -e 'already installed' -e '^$' >&2 || true
+    # A browser without a profile is reported by certs_generate, in plain words.
+    mkcert -install 2>&1 | grep -v -e 'already installed' -e 'security databases found' -e '^$' >&2 || true
     return 0
   fi
 
@@ -161,8 +162,8 @@ certs_generate() {
     exit 1
   fi
   # mkcert marks what needs attention, such as a wildcard browsers reject, with
-  # this sign. The rest repeats the summary below.
-  grep '⚠' <<<"${mkcert_output}" >&2 || true
+  # this sign. The rest repeats the summary below, and trust has its own line.
+  grep '⚠' <<<"${mkcert_output}" | grep -v 'mkcert -install' >&2 || true
 
   log_success "Certificate ready for ${domain}"
   echo ""
@@ -179,12 +180,29 @@ certs_generate() {
     echo "  valid          until $(cert_iso_date "${not_after#notAfter=}")"
   fi
 
+  cert_print_untrusted "${mkcert_output}"
+
   apply_certificates || return 1
   case "${CERTS_APPLIED}" in
   scanned) cert_print_served "${cert_file}" ;;
   restarted) echo "  served         yes, the proxy restarted to load it" ;;
   stopped) echo "  served         not yet, the proxy is not running. Start it with: $(basename "${0}") start" ;;
   esac
+}
+
+# Names what does not trust the local CA, from the notes mkcert prints. A
+# browser is one only when it has no profile yet: mkcert -install, which ran
+# just before, covers every profile it finds.
+cert_print_untrusted() {
+  local store
+  while IFS= read -r store; do
+    case "${store}" in
+    "") ;;
+    system) echo "  trusted        not by this machine, so browsers will show a warning. Run: mkcert -install" ;;
+    Java) echo "  trusted        not by Java. Run: mkcert -install" ;;
+    *) echo "  trusted        not by ${store}, which has no profile here. If you use it, open it once, then run: mkcert -install" ;;
+    esac
+  done < <(sed -n 's/.*the local CA is not installed in the \(.*\) trust store.*/\1/p' <<<"$1")
 }
 
 # Certificate files, keys excluded, in directory order. Empty when there are none.

@@ -130,7 +130,7 @@ func TestBothNetworksShareOwnershipAndReportTrust(t *testing.T) {
 		}
 	}
 	out := report.Render()
-	for _, want := range []string{"Tailscale", "NetBird", "saved devices of Paolo", "3 of your devices", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (netbird)", "machine-b (tailscale)"} {
+	for _, want := range []string{"Tailscale", "NetBird", "saved devices of Paolo", "3 of your devices", "forwarding", "saved IP differs", "not on the network", "peers login netbird", "machine-b (NetBird)", "machine-b (Tailscale)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
