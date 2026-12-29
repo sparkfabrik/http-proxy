@@ -176,6 +176,8 @@ PEERS_STATUS_FILE="${STATE_DIR}/tailscale-peers-status"
 PEERS_ALL_FILE="${STATE_DIR}/tailscale-peers-all.txt"
 PEERS_ALL_COLOR_FILE="${STATE_DIR}/tailscale-peers-all-color.txt"
 PEERS_CONTACTED_JSON="${STATE_DIR}/tailscale-peers-contacted.json"
+# The hostnames each peer forwards, read by bin/lib/hosts.sh.
+TAILSCALE_SUMMARY_FILE="${STATE_DIR}/tailscale-peers-summary"
 # Read by bin/lib/hosts.sh, which shellcheck follows only with -x.
 # shellcheck disable=SC2034
 HOSTS_STATE_FILE="${STATE_DIR}/hosts.tsv"
@@ -1138,12 +1140,15 @@ apply_peer_choice() {
   apply_optional_stacks
   apply_status_agent
   if ! is_running http-proxy 2>/dev/null; then
+    peers_enabled || rm -f "${TAILSCALE_SUMMARY_FILE}"
     return 0
   fi
   if peers_enabled; then
     dc_tailscale --progress quiet up -d --no-deps tailscale_peers
   else
     dc_tailscale --progress quiet stop tailscale_peers || stop_status=$?
+    # Or hosts would keep listing hostnames nothing forwards any more.
+    rm -f "${TAILSCALE_SUMMARY_FILE}"
     dc_cmd exec -T traefik sh -c 'rm -f -- /traefik/dynamic/tailscale-peer-*.yaml' || return 1
     return "${stop_status}"
   fi

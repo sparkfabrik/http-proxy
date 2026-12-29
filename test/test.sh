@@ -2536,6 +2536,20 @@ CURL
         error "--help exited ${rc}: $(echo "${out}" | tr '\n' ' ')"
     fi
 
+    # Through the CLI itself, which has to name the peer summary: the library
+    # tests above set that variable, so they pass even when the CLI does not.
+    mkdir -p "${dir}/home/.local/spark/http-proxy/state"
+    : >"${dir}/home/.local/spark/http-proxy/state/hosts.tsv"
+    cp "${dir}/summary" "${dir}/home/.local/spark/http-proxy/state/tailscale-peers-summary"
+    out="$(env HOME="${dir}/home" bin/spark-http-proxy hosts 2>&1)" || true
+    total=$((total + 1))
+    if echo "${out}" | grep -qE "macos.spark.loc +Mac-Test"; then
+        success "the CLI lists a hostname served by a peer"
+        passed=$((passed + 1))
+    else
+        error "the CLI did not list the peer hostname: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
     # The dispatch must be registered, or the fallthrough hands `hosts` to compose.
     total=$((total + 1))
     if awk '/^hosts\)/,/^  ;;/' bin/spark-http-proxy | grep -q "hosts_command"; then

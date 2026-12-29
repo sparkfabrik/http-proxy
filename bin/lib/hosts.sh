@@ -108,7 +108,7 @@ hosts_list() {
 
   if [[ "${#rows[@]}" -eq 0 ]]; then
     log_info "Nothing is being served through this proxy"
-    log_info "Expose a container with VIRTUAL_HOST, or start peer routing with: ${0} start-with-tailscale"
+    log_info "Expose a container with VIRTUAL_HOST, or reach your other machines with: ${0} peers enable tailscale (or netbird)"
     return 0
   fi
 
@@ -310,7 +310,7 @@ hosts_usage() {
   echo "  --json               The local records, machine-readable"
   echo ""
   echo "Hostnames served by other machines carry no directory, and are listed in full by:"
-  echo "  ${0} tailscale-peers --json"
+  echo "  ${0} peers status --json"
 }
 
 hosts_command() {
