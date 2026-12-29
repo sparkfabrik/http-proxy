@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `peers` says whether a hostname offered twice is a problem, once per machine. ([#192](https://github.com/sparkfabrik/http-proxy/issues/192))
+- `peers` asks for certificates only for hostnames without one, and suggests a wildcard. ([#192](https://github.com/sparkfabrik/http-proxy/issues/192))
+- `certs generate` names what does not trust the certificate and what to do. ([#192](https://github.com/sparkfabrik/http-proxy/issues/192))
 - `certs generate` prints a short summary that ends with whether the proxy serves the certificate, and `certs delete` says whether the removal was applied. ([#186](https://github.com/sparkfabrik/http-proxy/issues/186))
 - `upgrade` updates the CLI and compose files before the images. ([#181](https://github.com/sparkfabrik/http-proxy/pull/181))
 - `status` shows proxy, DNS, monitoring, and per-VPN forwarding in a compact view. Use `status --verbose` for the Compose container table. ([#183](https://github.com/sparkfabrik/http-proxy/pull/183))

@@ -86,15 +86,16 @@ type Report struct {
 	RefreshInterval string    `json:"refreshInterval"`
 	Source          string    `json:"source"`
 	// SourceUpdatedAt is when the status document the cycle used was produced.
-	SourceUpdatedAt     time.Time       `json:"sourceUpdatedAt,omitzero"`
-	SourceError         string          `json:"sourceError,omitempty"`
-	LocalError          string          `json:"localError,omitempty"`
-	Peers               []PeerReport    `json:"peers"`
-	Collisions          []Collision     `json:"collisions,omitempty"`
-	Networks            []NetworkReport `json:"networks"`
-	LocalFix            string          `json:"localFix,omitempty"`
-	Warnings            []PeerWarning   `json:"warnings,omitempty"`
-	certificateHostname string
+	SourceUpdatedAt time.Time       `json:"sourceUpdatedAt,omitzero"`
+	SourceError     string          `json:"sourceError,omitempty"`
+	LocalError      string          `json:"localError,omitempty"`
+	Peers           []PeerReport    `json:"peers"`
+	Collisions      []Collision     `json:"collisions,omitempty"`
+	Networks        []NetworkReport `json:"networks"`
+	LocalFix        string          `json:"localFix,omitempty"`
+	Warnings        []PeerWarning   `json:"warnings,omitempty"`
+	// Forwarded hostnames no certificate on this machine covers.
+	uncertified []string
 }
 
 // PeerReport is one machine's contribution, or why it made none.
@@ -122,6 +123,8 @@ type Collision struct {
 	AlsoOn          string `json:"alsoOn"`
 	ServedByNetwork string `json:"servedByNetwork,omitempty"`
 	AlsoOnNetwork   string `json:"alsoOnNetwork,omitempty"`
+
+	sameMachine bool
 }
 
 // discovery holds one cycle's collaborators and the state that outlives it.
@@ -199,7 +202,7 @@ func (d *discovery) runCycle(ctx context.Context) *Report {
 		for _, previous := range d.applied {
 			retained = append(retained, previous)
 		}
-		report.recordPeers(results, retained)
+		report.recordPeers(results, retained, d.certificateNames())
 		report.snapshotWarnings(results)
 		return report
 	}
@@ -229,7 +232,7 @@ func (d *discovery) runCycle(ctx context.Context) *Report {
 
 	d.applied = applied
 	d.reconcileApplied()
-	report.recordPeers(probed, forwarding)
+	report.recordPeers(probed, forwarding, d.certificateNames())
 	report.snapshotWarnings(probed)
 	report.Collisions = collisions
 	return report
@@ -427,9 +430,38 @@ type ownedRoutes struct {
 
 // owner is the machine holding a hostname.
 type owner struct {
-	id      string
-	name    string
-	network string
+	id           string
+	name         string
+	network      string
+	installation string
+	routes       []traefikapi.Route
+}
+
+// sameMachineTwice reports whether a peer looks like the holder reached over
+// the other network. Proxies that declare an installation are merged earlier,
+// so for two that declare none it goes by the name and the hostnames offered.
+func (o owner) sameMachineTwice(result probeResult) bool {
+	return o.network != "" && o.network != result.network &&
+		o.installation == "" && result.installationID == "" &&
+		strings.EqualFold(machineLabel(o.name), machineLabel(result.name)) &&
+		slices.Equal(offeredHosts(o.routes), offeredHosts(result.routes))
+}
+
+func offeredHosts(routes []traefikapi.Route) []string {
+	var hosts []string
+	for _, route := range routes {
+		for _, host := range route.Hosts {
+			hosts = append(hosts, host.Value)
+		}
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts)
+}
+
+// machineLabel is a machine's name without its network's domain.
+func machineLabel(name string) string {
+	label, _, _ := strings.Cut(name, ".")
+	return label
 }
 
 // resolveOwnership drops routes for a hostname already served and reports each
@@ -465,12 +497,13 @@ func resolveOwnership(results []probeResult, local *localRoutes) ([]ownedRoutes,
 				collisions = append(collisions, Collision{
 					Host: host, ServedBy: holder.name, ServedByNetwork: holder.network,
 					AlsoOn: result.name, AlsoOnNetwork: result.network,
+					sameMachine: holder.sameMachineTwice(result),
 				})
 				continue
 			}
 			for _, host := range route.Hosts {
 				if _, claimed := owners[host.Value]; !claimed {
-					owners[host.Value] = owner{id: result.id, name: result.name, network: result.network}
+					owners[host.Value] = owner{id: result.id, name: result.name, network: result.network, installation: result.installationID, routes: result.routes}
 					machine.hosts = append(machine.hosts, host.Value)
 				}
 			}
@@ -792,7 +825,7 @@ func (d *discovery) reconcileConfigs(keep map[string]struct{}) error {
 
 // candidateReports describes machines not probed this cycle.
 // recordPeers pairs each outcome with the routes that are on disk.
-func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
+func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes, certificates []string) {
 	snapshot := r.Networks[1]
 	machines := make(map[string]ownedRoutes, len(owned))
 	for _, machine := range owned {
@@ -801,8 +834,10 @@ func (r *Report) recordPeers(results []probeResult, owned []ownedRoutes) {
 
 	for _, result := range results {
 		machine := machines[result.id]
-		if r.certificateHostname == "" {
-			r.certificateHostname = firstCertificateHostname(machine.routes)
+		for _, hostname := range certificateHostnames(machine.routes) {
+			if !certified(hostname, certificates) && !slices.Contains(r.uncertified, hostname) {
+				r.uncertified = append(r.uncertified, hostname)
+			}
 		}
 		peer := PeerReport{
 			Name: result.name, Address: result.address, Status: result.status,

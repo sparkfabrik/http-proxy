@@ -2,6 +2,9 @@ package main
 
 import (
 	"github.com/sparkfabrik/http-proxy/pkg/netbird"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,11 +22,12 @@ func TestStatusShowsForwardedMachinesAndCertificateExample(t *testing.T) {
 	}}
 	d := testDiscovery(t, cfg, fakeSource{document: tailnetStatus}, probe)
 	report := d.runCycle(t.Context())
-	wantCommand := "spark-http-proxy certs generate 'app.loc'"
+	wantHint := "Browsers show a security warning on https:// for 3 hostnames: no certificate on this machine\n" +
+		"  spark-http-proxy certs generate 'app.loc'\n  spark-http-proxy certs generate 'api.loc'\n"
 	for _, out := range []string{report.render(report.UpdatedAt, false, true), report.Render()} {
 		for _, want := range []string{
 			"machine-b", "app.loc, api.loc", "machine-c", "docs.loc",
-			"Over HTTPS each needs a certificate here, for example:", wantCommand,
+			wantHint, "1 hostname on two machines: requests from here go to this machine, not to machine-b",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("report lacks %q:\n%s", want, out)
@@ -75,8 +79,67 @@ func TestCertificateExampleRequiresALiteralHostname(t *testing.T) {
 		wildcardRoute("remote.loc"),
 		hostRoute("bad'hostname.loc"),
 	}
-	if got := firstCertificateHostname(routes); got != "" {
+	if got := certificateHostnames(routes); got != nil {
 		t.Errorf("certificate example used an invalid or non-literal hostname %q", got)
+	}
+}
+
+func TestCertificateHintLeavesOutCoveredHostnames(t *testing.T) {
+	d := testDiscovery(t, &config.TailscaleConfig{Enabled: true}, fakeSource{document: tailnetStatus}, &fakeProbe{routes: map[string][]traefikapi.Route{
+		"http://http-proxy:8080": nil,
+		peerURL("100.64.0.2"): {hostRoute("a.site.loc"), hostRoute("b.site.loc"), hostRoute("deep.a.site.loc"),
+			hostRoute("exact.loc"), hostRoute("a.shop.loc"), hostRoute("b.shop.loc")},
+	}})
+	tls := "tls:\n  certificates:\n" +
+		"    - certFile: /traefik/certs/_wildcard_.site.loc.pem\n      keyFile: /traefik/certs/_wildcard_.site.loc-key.pem\n" +
+		"    - certFile: /traefik/certs/exact.loc.pem\n      keyFile: /traefik/certs/exact.loc-key.pem\n"
+	if err := os.MkdirAll(d.config.TraefikDynamicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.config.TraefikDynamicDir, "auto-tls.yml"), []byte(tls), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := d.runCycle(t.Context())
+	want := []string{"deep.a.site.loc", "a.shop.loc", "b.shop.loc"}
+	if !slices.Equal(report.uncertified, want) {
+		t.Errorf("uncertified = %v, want %v", report.uncertified, want)
+	}
+	if got, want := certificateDomains(report.uncertified), []string{"deep.a.site.loc", "*.shop.loc"}; !slices.Equal(got, want) {
+		t.Errorf("domains = %v, want %v", got, want)
+	}
+}
+
+func TestCollisionsSayWhetherAnythingIsWrong(t *testing.T) {
+	result := func(network, name, installation string) probeResult {
+		return probeResult{
+			candidate: candidate{id: network + name, name: name, network: network, address: "10.0.0.1"},
+			status:    statusOK, installationID: installation,
+			routes: []traefikapi.Route{hostRoute("app.loc"), hostRoute("api.loc")},
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second probeResult
+		want, reject  string
+	}{
+		{"one old machine on two networks",
+			result(tailscaleNetwork, "desk", ""), result(netbirdNetwork, "desk.peers.example.com", ""),
+			"desk is reachable over both Tailscale and NetBird\n  2 hostnames forwarded over Tailscale. Nothing is broken.", "two machines"},
+		{"same name, different installations",
+			result(tailscaleNetwork, "desk", "one"), result(netbirdNetwork, "desk.peers.example.com", "two"),
+			"2 hostnames on two machines: requests from here go to desk (Tailscale), not to desk.peers.example.com (NetBird)\n  app.loc, api.loc", "Nothing is broken"},
+		{"two machines on one network",
+			result(tailscaleNetwork, "desk", ""), result(tailscaleNetwork, "laptop", ""),
+			"To reach laptop instead, stop the container on desk.", "Nothing is broken"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, collisions := resolveOwnership([]probeResult{tc.first, tc.second}, nil)
+			plain := (&Report{UpdatedAt: time.Now(), Collisions: collisions}).Render()
+			requireReportText(t, plain, tc.want)
+			if strings.Contains(plain, tc.reject) {
+				t.Errorf("report contains %q:\n%s", tc.reject, plain)
+			}
+		})
 	}
 }
 
@@ -161,7 +224,7 @@ func TestRenderRowStatesAndCollisions(t *testing.T) {
 	}, Collisions: []Collision{{Host: "shared.loc", ServedBy: "local", AlsoOn: "laptop"}}}
 	plain := r.Render()
 	requireReportText(t, plain, "✓ forwarding", "desktop: no proxy running", "✗ no IPv4 tailnet address", tailscaleStatusFix,
-		"shared.loc is served by local, and also offered by laptop",
+		"1 hostname on two machines: requests from here go to this machine, not to laptop\n  shared.loc\n  To reach laptop instead, stop the container here.",
 		"3 machines · 1 runs the proxy · 1 hostname forwarded")
 	if strings.Contains(plain, "(retry") {
 		t.Errorf("report claims a retry without a retry time:\n%s", plain)

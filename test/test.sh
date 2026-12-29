@@ -1530,7 +1530,12 @@ STUB
 if [ "$1" = "-install" ]; then
     echo "The local CA is already installed in the system trust store! 👍"
     echo "The local CA is now installed in the Firefox trust store (requires browser restart)! 🦊"
+    [ -z "${STUB_MKCERT_UNTRUSTED:-}" ] || echo "ERROR: no Firefox security databases found"
     exit 0
+fi
+if [ -n "${STUB_MKCERT_UNTRUSTED:-}" ]; then
+    echo "Note: the local CA is not installed in the ${STUB_MKCERT_UNTRUSTED} trust store."
+    echo 'Run "mkcert -install" for certificates to be trusted automatically ⚠️'
 fi
 echo "Created a new certificate valid for the following names 📜"
 echo "Warning: many browsers don't support second-level wildcards ⚠️"
@@ -1550,6 +1555,27 @@ NOISY
         passed=$((passed + 1))
     else
         error "mkcert messages were not filtered as expected: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    # What does not trust the certificate gets one line, in place of mkcert's
+    # error and its advice to run the command that has just run.
+    out="$(stub_generate STUB_MKCERT_UNTRUSTED=Firefox)" || true
+    total=$((total + 1))
+    if echo "${out}" | grep -q "trusted  *not by Firefox, which has no profile here" &&
+        ! echo "${out}" | grep -qE "security databases|trusted automatically"; then
+        success "a browser without a profile is explained instead of shown as an error"
+        passed=$((passed + 1))
+    else
+        error "the missing browser profile is not explained: $(echo "${out}" | tr '\n' ' ')"
+    fi
+
+    out="$(stub_generate STUB_MKCERT_UNTRUSTED=system)" || true
+    total=$((total + 1))
+    if echo "${out}" | grep -q "trusted  *not by this machine"; then
+        success "a certificate the system does not trust is reported"
+        passed=$((passed + 1))
+    else
+        error "an untrusted certificate is not reported: $(echo "${out}" | tr '\n' ' ')"
     fi
 
     rc=0; out="$(stub_generate STUB_MKCERT_FAILS=1)" || rc=$?

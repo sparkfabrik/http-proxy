@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -82,8 +83,8 @@ func (r *Report) status(color, historical bool) string {
 		return ""
 	}
 	text := termfmt.Table("", rows)
-	if r.certificateHostname != "" {
-		text += fmt.Sprintf("             HTTPS needs a certificate here · {{cli}} certs generate '%s'\n", r.certificateHostname)
+	if len(r.uncertified) != 0 {
+		text += fmt.Sprintf("             HTTPS needs a certificate here · {{cli}} certs generate '%s'\n", certificateDomains(r.uncertified)[0])
 	}
 	return text
 }
@@ -148,18 +149,70 @@ func (r *Report) networkStatus(network NetworkReport, noun string) (termfmt.Styl
 
 var certificateHostnamePattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
-func firstCertificateHostname(routes []traefikapi.Route) string {
+func certificateHostnames(routes []traefikapi.Route) []string {
+	var hostnames []string
 	for _, route := range routes {
 		for _, host := range route.Hosts {
 			if !host.IsRegexp && len(host.Value) <= 253 && certificateHostnamePattern.MatchString(host.Value) {
-				return host.Value
+				hostnames = append(hostnames, host.Value)
 			}
 		}
 	}
-	return ""
+	return hostnames
 }
 
-func writeCertificateHint(b *strings.Builder, hostname string, color bool) {
-	fmt.Fprintf(b, "  %s\n    spark-http-proxy certs generate '%s'\n",
-		termfmt.Header.Render("Over HTTPS each needs a certificate here, for example:", color), hostname)
+// certificateNames are the names of the certificates this proxy serves. The
+// certs command names each file after its domain, and the entrypoint lists the
+// files here, so the certificates themselves need not be readable.
+func (d *discovery) certificateNames() []string {
+	data, err := os.ReadFile(filepath.Join(d.config.TraefikDynamicDir, "auto-tls.yml"))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for line := range strings.Lines(string(data)) {
+		if _, file, found := strings.Cut(line, "certFile:"); found {
+			name := strings.TrimSuffix(filepath.Base(strings.TrimSpace(file)), ".pem")
+			names = append(names, strings.ReplaceAll(name, "_wildcard_", "*"))
+		}
+	}
+	return names
+}
+
+// certified applies the rule browsers do: a wildcard matches one label.
+func certified(hostname string, certificates []string) bool {
+	_, parent, _ := strings.Cut(hostname, ".")
+	return slices.ContainsFunc(certificates, func(name string) bool {
+		return strings.EqualFold(name, hostname) || strings.EqualFold(name, "*."+parent)
+	})
+}
+
+// certificateDomains are the fewest domains to generate for the hostnames: a
+// wildcard where several share a parent. Browsers reject one directly under a
+// top-level domain, so those hostnames stay as they are.
+func certificateDomains(hostnames []string) []string {
+	siblings := make(map[string]int)
+	for _, hostname := range hostnames {
+		_, parent, _ := strings.Cut(hostname, ".")
+		siblings[parent]++
+	}
+	var domains []string
+	for _, hostname := range hostnames {
+		domain := hostname
+		if _, parent, _ := strings.Cut(hostname, "."); siblings[parent] > 1 && strings.Contains(parent, ".") {
+			domain = "*." + parent
+		}
+		if !slices.Contains(domains, domain) {
+			domains = append(domains, domain)
+		}
+	}
+	return domains
+}
+
+func writeCertificateHint(b *strings.Builder, hostnames []string, color bool) {
+	fmt.Fprintf(b, "\n%s\n", termfmt.Warning.Render(
+		"Browsers show a security warning on https:// for "+plural(len(hostnames), "hostname")+": no certificate on this machine", color))
+	for _, domain := range certificateDomains(hostnames) {
+		fmt.Fprintf(b, "  spark-http-proxy certs generate '%s'\n", domain)
+	}
 }
