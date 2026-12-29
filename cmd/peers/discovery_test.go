@@ -372,6 +372,40 @@ func TestPeerTraefikConfig(t *testing.T) {
 	}
 }
 
+func TestPeerTraefikConfigKeepsTheScheme(t *testing.T) {
+	const plain, secure = "http://100.64.0.2:80", "https://100.64.0.2:443"
+	both, only, path := hostRoute("app.loc"), hostRoute("app.loc"), hostRoute("app.loc")
+	both.HTTPS = true
+	only.HTTPS, only.HTTPSOnly = true, true
+	path.Rule, path.Priority = "Host(`app.loc`) && Path(`/hook`)", 100
+
+	for _, tc := range []struct {
+		name   string
+		routes []traefikapi.Route
+		// The URL each router forwards to, empty when there is no such router.
+		want map[string]string
+	}{
+		{"served over both", []traefikapi.Route{both}, map[string]string{"0": plain, "tls-0": secure}},
+		{"served over HTTPS only", []traefikapi.Route{only}, map[string]string{"0": "", "tls-0": secure}},
+		{"served over HTTP only", []traefikapi.Route{hostRoute("app.loc")}, map[string]string{"0": plain, "tls-0": plain}},
+		{"an HTTP path does not take HTTPS requests", []traefikapi.Route{both, path},
+			map[string]string{"0": plain, "tls-0": secure, "1": plain, "tls-1": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := peerTraefikConfig("machine-b", "100.64.0.2", tc.routes)
+			for suffix, want := range tc.want {
+				var got string
+				if router := cfg.HTTP.Routers["tailscale-peer-machine-b-"+suffix]; router != nil {
+					got = cfg.HTTP.Services[router.Service].LoadBalancer.Servers[0].URL
+				}
+				if got != want {
+					t.Errorf("router %s forwards to %q, want %q", suffix, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestPeerSlug(t *testing.T) {
 	tests := []struct {
 		in   string

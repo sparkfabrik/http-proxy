@@ -70,6 +70,7 @@ PEER_SHARED_CONTAINER="test-peer-shared-app"
 LOCAL_SHARED_CONTAINER="test-local-shared-app"
 PEER_HOSTNAME="peer1.${TEST_DOMAIN}"
 PEER_SHARED_HOSTNAME="peer2.${TEST_DOMAIN}"
+PEER_HTTPS_HOSTNAME="peer3.${TEST_DOMAIN}"
 PEER_ROOT_BODY="body-from-peer-root-container"
 PEER_API_BODY="body-from-peer-mounted-container"
 PEER_SHARED_BODY="body-from-peer-shared-container"
@@ -886,6 +887,8 @@ api:
 entryPoints:
   http:
     address: ":80"
+  https:
+    address: ":443"
   traefik:
     address: ":30000"
 
@@ -899,7 +902,8 @@ serversTransport:
 EOF
 }
 
-# Writes the routing table the stand-in publishes, http entrypoint only.
+# Writes the routing table the stand-in publishes: http entrypoint only, except
+# one hostname served over https alone.
 write_peer_routing_table() {
     mkdir -p "$PEER_DYNAMIC_DIR"
 
@@ -929,6 +933,11 @@ http:
       rule: "Host(\`${PEER_SHARED_HOSTNAME}\`)"
       service: shared
       entryPoints: [http]
+    secure-0:
+      rule: "Host(\`${PEER_HTTPS_HOSTNAME}\`)"
+      service: remote
+      entryPoints: [https]
+      tls: {}
   services:
     remote:
       loadBalancer:
@@ -3466,6 +3475,14 @@ test_tailscale_peer_routing() {
     total=$((total + 1))
     if test_body_https "$PEER_HOSTNAME" "" "$PEER_ROOT_BODY" \
         "the same hostname over HTTPS, terminated locally"; then
+        passed=$((passed + 1))
+    fi
+
+    # Only the second machine's own https entrypoint answers this one, so a
+    # body here proves an HTTPS request is forwarded to it as HTTPS.
+    total=$((total + 1))
+    if test_body_https "$PEER_HTTPS_HOSTNAME" "" "$PEER_ROOT_BODY" \
+        "a hostname the second machine serves over HTTPS only is reached over HTTPS"; then
         passed=$((passed + 1))
     fi
 

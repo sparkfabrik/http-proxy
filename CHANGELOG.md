@@ -71,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An application on a peer receives `X-Forwarded-Proto: https` for a page opened over HTTPS. ([#194](https://github.com/sparkfabrik/http-proxy/issues/194))
+- A hostname that a peer serves only over HTTPS is forwarded. ([#194](https://github.com/sparkfabrik/http-proxy/issues/194))
 - `hosts` lists the hostnames forwarded from other machines again. ([#190](https://github.com/sparkfabrik/http-proxy/issues/190))
 - `hosts` lists containers routed only by `traefik.*` labels. ([#190](https://github.com/sparkfabrik/http-proxy/issues/190))
 - `self-update` no longer stops on untracked files, and names the files when it does stop. ([#188](https://github.com/sparkfabrik/http-proxy/issues/188))
