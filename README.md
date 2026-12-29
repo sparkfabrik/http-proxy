@@ -886,7 +886,7 @@ Peer routing lets you reach containers on your other machines by the same hostna
 
 ### How it works
 
-The local proxy serves its own containers first. If a hostname has no local route, the proxy can forward it to a peer that serves it. It keeps the HTTP `Host` header and uses HTTP for the hop inside the VPN. HTTPS terminates on the machine making the request. Install a certificate for each forwarded hostname on that machine, for example with `spark-http-proxy certs generate app.loc`.
+The local proxy serves its own containers first. If a hostname has no local route, the proxy can forward it to a peer that serves it. It keeps the HTTP `Host` header and the scheme: HTTP requests go to port 80 of the peer and HTTPS requests to port 443, so the application sees the scheme the browser used. A hostname the peer serves only over HTTP is reached on port 80 in both cases. HTTPS terminates on the machine making the request, which does not verify the certificate of the peer. Install a certificate for each forwarded hostname on that machine, for example with `spark-http-proxy certs generate app.loc`.
 
 #### Request path
 
@@ -908,7 +908,7 @@ sequenceDiagram
         PA->>CA: GET / (Host: app.loc)
         CA-->>PA: 200
     else no local container serves it
-        Note over PA,PB: plain HTTP inside the VPN, Host header unchanged
+        Note over PA,PB: same scheme as the browser, Host header unchanged
         PA->>PB: GET / (Host: app.loc)
         PB->>CB: GET / (Host: app.loc)
         CB-->>PB: 200

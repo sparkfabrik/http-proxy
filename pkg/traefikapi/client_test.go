@@ -59,7 +59,9 @@ func TestRoutersErrors(t *testing.T) {
 func TestRoutes(t *testing.T) {
 	routers := []Router{
 		{Name: "app-0@file", Provider: "file", Rule: "Host(`app.loc`)", Priority: 49, EntryPoints: []string{"http"}, Status: "enabled"},
-		{Name: "app-tls-0@file", Provider: "file", Rule: "Host(`app.loc`)", Priority: 49, EntryPoints: []string{"https"}, Status: "enabled"},
+		{Name: "app-tls-0@file", Provider: "file", Rule: "Host(`app.loc`)", Priority: 49, EntryPoints: []string{"https"}, Status: "enabled", TLS: &struct{}{}},
+		{Name: "secure@docker", Provider: "docker", Rule: "Host(`secure.loc`)", Priority: 18, EntryPoints: []string{"https"}, Status: "enabled", TLS: &struct{}{}},
+		{Name: "no-tls@docker", Provider: "docker", Rule: "Host(`plain-on-443.loc`)", Priority: 24, EntryPoints: []string{"https"}, Status: "enabled"},
 		{Name: "api-0@file", Provider: "file", Rule: "Host(`app.loc`) && (PathPrefix(`/api/`) || Path(`/api`))", Priority: 10004, EntryPoints: []string{"http"}, Status: "enabled"},
 		{Name: "dashboard@internal", Provider: "internal", Rule: "PathPrefix(`/api`)", Priority: 9, EntryPoints: []string{"http"}, Status: "enabled"},
 		{Name: "tailscale-peer-machine-b-0@file", Provider: "file", Rule: "Host(`remote.loc`)", Priority: 49, EntryPoints: []string{"http"}, Status: "enabled"},
@@ -68,7 +70,8 @@ func TestRoutes(t *testing.T) {
 	}
 
 	want := []Route{
-		{Rule: "Host(`app.loc`)", Priority: 49, Hosts: []Host{{Value: "app.loc"}}},
+		{Rule: "Host(`app.loc`)", Priority: 49, Hosts: []Host{{Value: "app.loc"}}, HTTPS: true},
+		{Rule: "Host(`secure.loc`)", Priority: 18, Hosts: []Host{{Value: "secure.loc"}}, HTTPS: true, HTTPSOnly: true},
 		{Rule: "Host(`app.loc`) && (PathPrefix(`/api/`) || Path(`/api`))", Priority: 10004, Hosts: []Host{{Value: "app.loc"}}},
 	}
 

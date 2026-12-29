@@ -48,6 +48,8 @@ type Router struct {
 	Priority    int      `json:"priority"`
 	EntryPoints []string `json:"entryPoints"`
 	Status      string   `json:"status"`
+	// TLS is set when the router answers TLS connections, and only those.
+	TLS *struct{} `json:"tls"`
 }
 
 // Middleware is the subset of a Traefik middleware the declaration check needs.
@@ -72,6 +74,10 @@ type Route struct {
 	Rule     string
 	Priority int
 	Hosts    []Host
+	// HTTPS is set when the machine serves the route over HTTPS, HTTPSOnly when
+	// it does not serve it over plain HTTP as well.
+	HTTPS     bool
+	HTTPSOnly bool
 }
 
 // MaxHostPatternLength bounds a peer-supplied pattern before it is compiled.
@@ -199,7 +205,8 @@ type Result struct {
 }
 
 // Routes keeps the routers naming a hostname the machine serves itself, and
-// refuses any rule a hostname does not bound.
+// refuses any rule a hostname does not bound. The HTTP and HTTPS routers of one
+// rule become one route.
 func Routes(routers []Router) Result {
 	result := Result{Routes: make([]Route, 0, len(routers))}
 
@@ -213,7 +220,9 @@ func Routes(routers []Router) Result {
 		if strings.HasPrefix(router.Name, PeerRouterPrefix) {
 			continue
 		}
-		if !slices.Contains(router.EntryPoints, "http") {
+		plain := router.TLS == nil && slices.Contains(router.EntryPoints, "http")
+		secure := router.TLS != nil && slices.Contains(router.EntryPoints, "https")
+		if !plain && !secure {
 			continue
 		}
 		hosts := ExtractHosts(router.Rule)
@@ -221,10 +230,24 @@ func Routes(routers []Router) Result {
 			continue
 		}
 		if !hostConstrained(router.Rule) {
-			result.Rejected = append(result.Rejected, router.Rule)
+			if !slices.Contains(result.Rejected, router.Rule) {
+				result.Rejected = append(result.Rejected, router.Rule)
+			}
 			continue
 		}
-		result.Routes = append(result.Routes, Route{Rule: router.Rule, Priority: router.Priority, Hosts: hosts})
+		i := slices.IndexFunc(result.Routes, func(route Route) bool {
+			return route.Rule == router.Rule && route.Priority == router.Priority
+		})
+		if i < 0 {
+			i = len(result.Routes)
+			result.Routes = append(result.Routes, Route{Rule: router.Rule, Priority: router.Priority, Hosts: hosts, HTTPSOnly: true})
+		}
+		if plain {
+			result.Routes[i].HTTPSOnly = false
+		}
+		if secure {
+			result.Routes[i].HTTPS = true
+		}
 	}
 
 	return result

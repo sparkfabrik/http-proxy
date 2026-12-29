@@ -26,8 +26,9 @@ const (
 	// peerAPIPort is where a proxy publishes its read-only routing table.
 	peerAPIPort = 30000
 
-	// peerForwardPort is the plain entrypoint a forwarded request is sent to.
-	peerForwardPort = 80
+	// The entrypoints of the peer a forwarded request is sent to.
+	peerHTTPPort  = 80
+	peerHTTPSPort = 443
 
 	probeTimeout = 2 * time.Second
 
@@ -611,35 +612,60 @@ func (d *discovery) localHosts(ctx context.Context) (*localRoutes, error) {
 	return local, nil
 }
 
-// peerTraefikConfig builds one machine's forwarding configuration: one service,
-// and a router per entrypoint for each route.
+// peerTraefikConfig builds one machine's forwarding configuration. An HTTPS
+// request goes to the peer's HTTPS entrypoint, so the peer itself tells the
+// application which scheme the browser used, and no forwarded header has to be
+// trusted. A hostname the peer serves only over HTTP is still answered over
+// HTTPS here, through the peer's plain entrypoint.
 func peerTraefikConfig(slug, address string, routes []traefikapi.Route) *config.TraefikConfig {
 	traefikConfig := config.NewTraefikConfig()
-	serviceName := traefikapi.PeerRouterPrefix + slug
+	plainService := traefikapi.PeerRouterPrefix + slug
+	// A slug has no underscore, so this cannot be another machine's service.
+	secureService := plainService + "_https"
+
+	secureHosts := make(map[string]bool)
+	for _, route := range routes {
+		for _, host := range route.Hosts {
+			secureHosts[host.Value] = secureHosts[host.Value] || route.HTTPS
+		}
+	}
 
 	for i, route := range routes {
 		// Copies the peer's rule and priority unchanged.
-		traefikConfig.HTTP.Routers[fmt.Sprintf("%s-%d", serviceName, i)] = &config.Router{
-			Rule:        route.Rule,
-			Service:     serviceName,
-			Priority:    route.Priority,
-			EntryPoints: []string{"http"},
+		if !route.HTTPSOnly {
+			traefikConfig.HTTP.Routers[fmt.Sprintf("%s-%d", plainService, i)] = &config.Router{
+				Rule:        route.Rule,
+				Service:     plainService,
+				Priority:    route.Priority,
+				EntryPoints: []string{"http"},
+			}
 		}
-		traefikConfig.HTTP.Routers[fmt.Sprintf("%s-tls-%d", serviceName, i)] = &config.Router{
+
+		service := secureService
+		if !route.HTTPS {
+			if slices.ContainsFunc(route.Hosts, func(host traefikapi.Host) bool { return secureHosts[host.Value] }) {
+				// Another route answers this hostname over HTTPS on the peer.
+				continue
+			}
+			service = plainService
+		}
+		traefikConfig.HTTP.Routers[fmt.Sprintf("%s-tls-%d", plainService, i)] = &config.Router{
 			Rule:        route.Rule,
-			Service:     serviceName,
+			Service:     service,
 			Priority:    route.Priority,
 			EntryPoints: []string{"https"},
 			TLS:         &config.RouterTLSConfig{},
 		}
 	}
 
-	traefikConfig.HTTP.Services[serviceName] = &config.Service{
-		LoadBalancer: &config.LoadBalancer{
-			Servers: []config.Server{
-				{URL: fmt.Sprintf("http://%s:%d", address, peerForwardPort)},
-			},
-		},
+	urls := map[string]string{
+		plainService:  fmt.Sprintf("http://%s:%d", address, peerHTTPPort),
+		secureService: fmt.Sprintf("https://%s:%d", address, peerHTTPSPort),
+	}
+	for _, router := range traefikConfig.HTTP.Routers {
+		traefikConfig.HTTP.Services[router.Service] = &config.Service{
+			LoadBalancer: &config.LoadBalancer{Servers: []config.Server{{URL: urls[router.Service]}}},
+		}
 	}
 
 	return traefikConfig
