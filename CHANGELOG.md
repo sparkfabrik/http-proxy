@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hosts` lists the hostnames forwarded from other machines again. ([#190](https://github.com/sparkfabrik/http-proxy/issues/190))
+- `hosts` lists containers routed only by `traefik.*` labels. ([#190](https://github.com/sparkfabrik/http-proxy/issues/190))
 - `self-update` no longer stops on untracked files, and names the files when it does stop. ([#188](https://github.com/sparkfabrik/http-proxy/issues/188))
 - A logged-out or stopped Tailscale is reported as not connected instead of an empty tailnet. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))
 - `upgrade` no longer prints every image layer it pulls. ([#185](https://github.com/sparkfabrik/http-proxy/pull/185))

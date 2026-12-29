@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +15,7 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
 	"github.com/sparkfabrik/http-proxy/pkg/logger"
 	"gopkg.in/yaml.v3"
@@ -983,6 +987,53 @@ func TestOnlyAnExposedContainerCountsAsServed(t *testing.T) {
 func TestLabelHostnamesIsEmptyWithoutARule(t *testing.T) {
 	if hosts := labelHostnames(map[string]string{"traefik.enable": "true"}); len(hosts) != 0 {
 		t.Errorf("expected no hostnames, got %v", hosts)
+	}
+}
+
+// Through processContainer, because a container without VIRTUAL_HOST used to be
+// skipped before its labels were read.
+func TestProcessContainerRecordsALabelRoutedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name, enable string
+		want         []string
+	}{
+		{"exposed", "true", []string{"labelled.spark.loc"}},
+		{"not exposed", "false", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(types.ContainerJSON{
+					ContainerJSONBase: &types.ContainerJSONBase{
+						ID: "abc", Name: "/app-1", State: &types.ContainerState{Running: true},
+					},
+					Config: &container.Config{Labels: map[string]string{
+						"traefik.enable":                tc.enable,
+						"traefik.http.routers.app.rule": "Host(`labelled.spark.loc`)",
+					}},
+					NetworkSettings: &types.NetworkSettings{},
+				})
+			}))
+			defer server.Close()
+			docker, err := client.NewClientWithOpts(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithVersion("1.41"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cl := NewCompatibilityLayer(&CompatibilityConfig{TraefikDynamicDir: t.TempDir()})
+			cl.SetDependencies(docker, logger.New("test"))
+			if _, err := cl.processContainer(context.Background(), "abc"); err != nil {
+				t.Fatal(err)
+			}
+
+			var got []string
+			for _, row := range cl.hosts["abc"] {
+				got = append(got, row.hostname)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("recorded %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

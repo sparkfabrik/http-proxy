@@ -452,6 +452,18 @@ func (cl *CompatibilityLayer) processContainer(ctx context.Context, containerID 
 		return "", nil
 	}
 
+	// Recorded though Traefik routes it, so hosts shows the whole picture.
+	// Before the VIRTUAL_HOST check, since these containers rarely declare one.
+	// Always recorded, with nothing when the container is not exposed, so
+	// turning traefik.enable off clears the rows it had.
+	if utils.HasTraefikLabel(inspect.Config.Labels) {
+		var served []string
+		if traefikExposed(inspect.Config.Labels) {
+			served = labelHostnames(inspect.Config.Labels)
+		}
+		cl.recordHosts(containerID, containerInfo, "traefik-labels", served)
+	}
+
 	// Skip if no VIRTUAL_HOST found. A container asking for a path without a
 	// host is a mistake rather than a container that opted out, so it is worth
 	// saying out loud: a path needs a hostname to sit on, and without
@@ -488,14 +500,6 @@ func (cl *CompatibilityLayer) processContainer(ctx context.Context, containerID 
 	// it. That is easy to hit when reaching for a middleware alongside a
 	// mounted path, and silent at debug level, so say it plainly instead.
 	if utils.HasTraefikLabel(inspect.Config.Labels) {
-		// Recorded though Traefik routes it, so hosts shows the whole picture.
-		// Always recorded, with nothing when the container is not exposed, so
-		// turning traefik.enable off clears the rows it had.
-		var served []string
-		if traefikExposed(inspect.Config.Labels) {
-			served = labelHostnames(inspect.Config.Labels)
-		}
-		cl.recordHosts(containerID, containerInfo, "traefik-labels", served)
 		if containerInfo.VirtualHost != "" {
 			cl.logger.Warn("Ignoring VIRTUAL_HOST and VIRTUAL_PATH on a container carrying a traefik. label",
 				"container_id", utils.FormatDockerID(containerID),
